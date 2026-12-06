@@ -1,5 +1,6 @@
 #import "AppDelegate.h"
 #import "AudioLock.h"
+#import "PriorityWindowController.h"
 #import <CoreAudio/CoreAudio.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <UserNotifications/UserNotifications.h>
@@ -12,6 +13,11 @@
 // it here so the preference is migratable across a future bundle-identifier
 // change — the way the device preference is.
 static NSString* const kPrefLaunchAtLogin = @"LaunchAtLogin";
+
+// Device priority: one switch for both locks, and whether the lists have been
+// seeded (the first switch-on opens the priority window).
+static NSString* const kPrefDevicePriorityEnabled = @"DevicePriorityEnabled";
+static NSString* const kPrefDevicePrioritySetUp = @"DevicePrioritySetUp";
 
 // Bundle identifier of the app before the LockAudio rename, and the keys it
 // used. Used once, on first launch under the new identifier, to migrate the
@@ -55,6 +61,7 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     NSStatusItem* statusItem;
     AudioLock* inputLock;
     AudioLock* outputLock;
+    PriorityWindowController* priorityWindow;
     BOOL menuOpen;
     BOOL screenLocked;
     // Shared listener block for all the CoreAudio property listeners.
@@ -249,6 +256,24 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
 }
 
 
+// Leave nothing muted behind: only devices LockAudio muted are unmuted.
+- ( void ) applicationWillTerminate : ( NSNotification* ) notification
+{
+    NSData *deviceData = [ AudioLock connectedDeviceIDs ];
+    if ( deviceData == nil )
+    {
+        return; // the saved record unmutes them on the next launch
+    }
+    const AudioDeviceID *devices = deviceData.bytes;
+    int numberOfDevices = (int)( deviceData.length / sizeof( AudioDeviceID ) );
+    for ( AudioLock *lock in self.locks )
+    {
+        [ lock invalidateDeviceCache ];
+        [ lock releaseMuteForQuitInDevices : devices count : numberOfDevices ];
+    }
+}
+
+
 // The status item can be hidden (macOS drops it behind the notch on a crowded
 // menu bar), and there is no Dock icon or window. Opening the app again while
 // it's running shows the menu at the pointer, so it's always reachable.
@@ -282,9 +307,19 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     for ( AudioLock *lock in self.locks )
     {
         [ lock invalidateDeviceCache ];
+        if ( !lock.enabled || ![ self priorityEnabled ] )
+        {
+            // Muting only happens under priority with the lock on.
+            [ lock releaseMuteInDevices : devices count : numberOfDevices ];
+        }
         if ( lock.enabled )
         {
             [ self enforceLock : lock devices : devices count : numberOfDevices ];
+        }
+        else if ( [ self priorityEnabled ] )
+        {
+            // New devices join both lists, whether or not the lock is on.
+            [ lock matchPriorityListInDevices : devices count : numberOfDevices ];
         }
     }
 
@@ -294,6 +329,11 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     {
         [ self populateMenu : menu ];
     }
+
+    if ( priorityWindow.window.visible )
+    {
+        [ priorityWindow reloadDevices ];
+    }
 }
 
 
@@ -302,12 +342,40 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
                  count : ( int ) numberOfDevices
 {
     NSString *dirName = lock.directionName;
+    BOOL notify = YES;
+    BOOL available;
 
+    if ( [ self priorityEnabled ] )
+    {
+        // The list (or a menu-pick override) decides the target; the 2.2
+        // built-in default, grace fallback and Bluetooth rule don't apply.
+        NSString *previousUID = lock.forcedUID;
+        available = [ lock resolvePriorityTargetInDevices : devices count : numberOfDevices ];
+        if ( !available )
+        {
+            // No ranked device connected: leave the system's pick alone.
+            return;
+        }
+        if ( [ lock reconcileMuteInDevices : devices count : numberOfDevices ] )
+        {
+            NSString *primary = lock.priorityList.firstObject[ AudioLockPriorityNameKey ] ?: @"The primary device";
+            [ self postNotificationForLock : lock
+                                      kind : @"muted"
+                                     title : [ NSString stringWithFormat : @"%@ muted", lock.capitalizedDirectionName ]
+                                      body : [ NSString stringWithFormat : @"%@ disconnected. LockAudio muted %@.", primary, lock.forcedName ] ];
+        }
+        // Only "another device took it" is news. A move because the target
+        // itself changed (better device connected, current one gone, override
+        // ended) is silent, like the 2.2 disconnect fallback.
+        notify = [ previousUID isEqualToString : lock.forcedUID ];
+    }
+    else
+    {
     // Resolve the forced device to a currently-connected AudioDeviceID. Prefers
     // the stable UID, falls back to the display name. This is what makes a
     // forced device survive disconnect/reconnect even though its AudioDeviceID
     // — and, for some devices like AirPods, its display name — can change.
-    BOOL available = [ lock resolveForcedDeviceInDevices : devices count : numberOfDevices ];
+    available = [ lock resolveForcedDeviceInDevices : devices count : numberOfDevices ];
 
     // Default the INPUT lock to the built-in microphone when nothing has ever
     // been saved. Output locking is opt-in, so it has no default device. The
@@ -341,6 +409,7 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     {
         LADebug("forced %{public}@ device '%{public}@' not connected; keeping saved selection for recovery", dirName, lock.forcedName );
         lock.missingSince = [ NSDate date ];
+    }
     }
 
     if ( lock.backingOff )
@@ -378,7 +447,10 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
         if ( forceStatus == noErr )
         {
             lock.consecutiveForceFailures = 0;
-            [ self postForcedNotificationForLock : lock offendingName : offendingName targetName : lock.forcedName ];
+            if ( notify )
+            {
+                [ self postForcedNotificationForLock : lock offendingName : offendingName targetName : lock.forcedName ];
+            }
         }
         else
         {
@@ -650,6 +722,9 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
         item.state = lock.enabled ? NSControlStateValueOn : NSControlStateValueOff;
     }
 
+    NSMenuItem *priorityItem = [ self addItemTo : target title : @"Device Priority" action : @selector(toggleDevicePriority) symbol : @"list.number" ];
+    priorityItem.state = [ self priorityEnabled ] ? NSControlStateValueOn : NSControlStateValueOff;
+
     // Notify toggles only appear for locks that are on.
     for ( AudioLock *lock in self.locks )
     {
@@ -665,6 +740,7 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
 
     [ target addItem : [ NSMenuItem separatorItem ] ];
 
+    [ self addItemTo : target title : @"Set Up Device Priority…" action : @selector(showPriorityWindow) symbol : @"list.number" ];
     [ self addItemTo : target title : @"Sound Settings…" action : @selector(openSoundSettings) symbol : @"gearshape" ];
 
     // Targeting Sparkle's controller lets it disable the item while a check
@@ -744,6 +820,19 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
         missingItem.state = NSControlStateValueOn;
     }
 
+    // Checked live: a hand-unmute keeps the lock engaged but the device is live.
+    if ( [ self priorityEnabled ] && lock.muteEngagedUID != nil && [ lock isDeviceMuted : lock.forcedID ] )
+    {
+        NSString *primary = lock.priorityList.firstObject[ AudioLockPriorityNameKey ] ?: @"the primary device";
+        [ targetMenu addItemWithTitle : [ NSString stringWithFormat : @"%@ muted until %@ reconnects", lock.capitalizedDirectionName, primary ]
+                               action : NULL keyEquivalent : @"" ];
+    }
+    else if ( [ self priorityEnabled ] && lock.muteUnavailable )
+    {
+        [ targetMenu addItemWithTitle : [ NSString stringWithFormat : @"Couldn’t mute: no connected %@ device can be muted", lock.directionName ]
+                               action : NULL keyEquivalent : @"" ];
+    }
+
     if ( lock.status == AudioLockStatusContested )
     {
         [ targetMenu addItemWithTitle : @"Another app keeps changing it; retrying soon" action : NULL keyEquivalent : @"" ];
@@ -798,6 +887,9 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     lock.suppressNotificationsUntil = [ NSDate dateWithTimeIntervalSinceNow : kUserSwitchQuietPeriod ];
     [ lock resetContention ];
     [ lock saveToDefaults ];
+    // With priority on, a menu pick outranks the list until it disconnects.
+    lock.priorityOverride = [ self priorityEnabled ];
+    [ lock savePriorityToDefaults ];
 
     [ self enforceLocks ];
 }
@@ -813,6 +905,95 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     lock.missingSince = [ NSDate distantPast ];
     [ lock resetContention ];
     [ self enforceLocks ];
+}
+
+
+- ( BOOL ) priorityEnabled
+{
+    return [ [ NSUserDefaults standardUserDefaults ] boolForKey : kPrefDevicePriorityEnabled ];
+}
+
+
+// Seeds both priority lists the first time they're needed (current device
+// first). Returns YES if it seeded now.
+- ( BOOL ) ensurePrioritySeeded
+{
+    NSUserDefaults *prefs = [ NSUserDefaults standardUserDefaults ];
+    if ( [ prefs boolForKey : kPrefDevicePrioritySetUp ] )
+    {
+        return NO;
+    }
+    NSData *deviceData = [ AudioLock connectedDeviceIDs ];
+    if ( deviceData == nil )
+    {
+        return NO;
+    }
+    const AudioDeviceID *devices = deviceData.bytes;
+    int numberOfDevices = (int)( deviceData.length / sizeof( AudioDeviceID ) );
+    for ( AudioLock *lock in self.locks )
+    {
+        [ lock invalidateDeviceCache ];
+        [ lock seedPriorityInDevices : devices count : numberOfDevices ];
+    }
+    [ prefs setBool : YES forKey : kPrefDevicePrioritySetUp ];
+    return YES;
+}
+
+
+- ( void ) toggleDevicePriority
+{
+    BOOL enable = ![ self priorityEnabled ];
+    BOOL seededNow = enable && [ self ensurePrioritySeeded ];
+    [ [ NSUserDefaults standardUserDefaults ] setBool : enable forKey : kPrefDevicePriorityEnabled ];
+
+    for ( AudioLock *lock in self.locks )
+    {
+        // Turning on: the list takes over; the device locked before isn't an
+        // override. Turning off: each lock keeps the device it's on now.
+        lock.priorityOverride = NO;
+        [ lock savePriorityToDefaults ];
+        [ lock saveToDefaults ];
+        // Away-already isn't "just disconnected" (see toggleLock:).
+        lock.missingSince = [ NSDate distantPast ];
+        [ lock resetContention ];
+    }
+    [ self enforceLocks ];
+
+    // First time on: show the lists so they can be ranked.
+    if ( seededNow )
+    {
+        [ self showPriorityWindow ];
+    }
+}
+
+
+- ( void ) showPriorityWindow
+{
+    [ self ensurePrioritySeeded ];
+    if ( priorityWindow == nil )
+    {
+        __weak typeof( self ) weakSelf = self;
+        priorityWindow = [ [ PriorityWindowController alloc ] initWithInputLock : inputLock
+                                                                     outputLock : outputLock
+                                                                       onChange : ^( AudioLock *lock ) {
+            // A list edit is deliberate, like a menu pick: stop any back-off.
+            [ lock resetContention ];
+            [ weakSelf enforceLocks ];
+        } ];
+    }
+    [ priorityWindow reloadDevices ];
+    [ self activateApp ];
+    NSWindow *window = priorityWindow.window;
+    if ( window.miniaturized )
+    {
+        [ window deminiaturize : nil ];
+    }
+    [ priorityWindow showWindow : nil ];
+    [ window makeKeyAndOrderFront : nil ];
+    // Activation is only a request on macOS 14+ and is usually declined while
+    // the menu closes, which left the window behind the frontmost app with no
+    // Dock icon to get it back (see showAbout). Bring it forward regardless.
+    [ window orderFrontRegardless ];
 }
 
 

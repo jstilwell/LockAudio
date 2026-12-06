@@ -37,6 +37,10 @@ typedef NS_ENUM(NSUInteger, AudioLockStatus) {
     AudioLockStatusContested,  // Backing off: another app keeps changing it.
 };
 
+/// Keys of a priority-list entry (an NSDictionary of strings).
+extern NSString * const AudioLockPriorityUIDKey;   // @"uid": CoreAudio device UID
+extern NSString * const AudioLockPriorityNameKey;  // @"name": last-seen display name
+
 @interface AudioLock : NSObject
 
 /// The direction this lock controls.
@@ -190,6 +194,90 @@ typedef NS_ENUM(NSUInteger, AudioLockStatus) {
 
 /// Sets the system's default device for this direction. Returns the OSStatus.
 - (OSStatus)applyForce:(AudioDeviceID)deviceID;
+
+#pragma mark - Device priority
+
+/// Ranked devices for this direction, best first. Each entry has
+/// AudioLockPriorityUIDKey and AudioLockPriorityNameKey. Persisted under
+/// InputPriority / OutputPriority and loaded by -loadFromDefaults.
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *priorityList;
+
+/// Persisted (Input/OutputPriorityOverride): the forced device is a menu pick
+/// that outranks the list while it stays connected.
+@property (nonatomic) BOOL priorityOverride;
+
+/// Writes priorityList and priorityOverride to NSUserDefaults.
+- (void)savePriorityToDefaults;
+
+/// Matches entries to connected participating devices (by UID, then by exact
+/// name for entries whose UID isn't connected, re-keying them), refreshes
+/// stored names, then appends unseen devices at the bottom. Returns
+/// @(AudioDeviceID) per entry, aligned with priorityList after appending;
+/// kAudioDeviceUnknown where an entry isn't connected.
+- (NSArray<NSNumber *> *)matchPriorityListInDevices:(const AudioDeviceID *)devices
+                                              count:(int)numberOfDevices;
+
+/// Removes one entry; the rest keep their order.
+- (void)forgetPriorityEntryAtIndex:(NSUInteger)index;
+
+/// Table-style move. `row` and `dropRow` count visible rows only; dropRow is
+/// the insertion point (0…visible count). Hidden entries travel with the
+/// visible entry they follow; hidden entries before the first visible one stay
+/// in front. Clears priorityOverride (reordering is a newer, deliberate choice).
+- (void)movePriorityRow:(NSUInteger)row
+                  toRow:(NSUInteger)dropRow
+         visibleIndexes:(NSIndexSet *)visibleIndexes;
+
+/// Persisted per direction: mute the fallback while the #1 entry is away.
+@property (nonatomic) BOOL muteWhenPrimaryAway;
+
+/// Persisted: UIDs this lock muted and still has to unmute.
+@property (nonatomic, copy) NSArray<NSString *> *mutedByLockUIDs;
+
+/// Set by resolvePriorityTargetInDevices:count:. muteWanted: the target should
+/// be muted. muteUnavailable: the #1 entry is away but no connected entry can
+/// be muted, so the normal target is used unmuted.
+@property (nonatomic, readonly) BOOL muteWanted;
+@property (nonatomic, readonly) BOOL muteUnavailable;
+
+/// The device muted for the current outage (in memory); nil when not engaged.
+/// Hand-unmuting it doesn't clear this, so it isn't muted again.
+@property (nonatomic, readonly, copy, nullable) NSString *muteEngagedUID;
+
+/// YES if the device's mute can be set in this direction (main element, else
+/// channels 1–8).
+- (BOOL)canMuteDevice:(AudioDeviceID)deviceID;
+- (BOOL)isDeviceMuted:(AudioDeviceID)deviceID;
+- (OSStatus)setMuted:(BOOL)muted device:(AudioDeviceID)deviceID;
+
+/// Call after resolvePriorityTargetInDevices:count:. Mutes the target once per
+/// outage when muteWanted (recording it only if LockAudio did the muting), and
+/// unmutes recorded devices that are connected and no longer wanted muted.
+/// Returns YES if it muted a device on this call.
+- (BOOL)reconcileMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices;
+
+/// Unmutes every recorded device that's connected and ends the engagement
+/// (option, priority, or lock switched off; app quitting).
+- (void)releaseMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices;
+
+/// Like releaseMuteInDevices:count:, for quitting: a recorded device the user
+/// already unmuted keeps its record, so the next launch doesn't mute it again.
+- (void)releaseMuteForQuitInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices;
+
+/// Sets forcedID / forcedUID / forcedName / forcedDeviceAvailable to the
+/// target: the override device while it's connected (otherwise the override is
+/// cleared), else the highest-ranked connected entry. Appends unseen devices as
+/// a side effect. Returns NO, with forcedDeviceAvailable NO and the forced
+/// identity untouched, when no entry is connected.
+- (BOOL)resolvePriorityTargetInDevices:(const AudioDeviceID *)devices
+                                 count:(int)numberOfDevices;
+
+/// Replaces priorityList: the lock's resolved forced device, or else the
+/// current system default; then the built-in device; then the other
+/// participating devices in `devices` order. Deduplicated by UID; devices
+/// without a UID are skipped.
+- (void)seedPriorityInDevices:(const AudioDeviceID *)devices
+                        count:(int)numberOfDevices;
 
 @end
 

@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.3.0 - 12-06-2026
+
+### Added
+
+- Device Priority: rank your input and output devices once, and each lock uses the best one that's connected. It steps down to the next device when one disconnects and moves back up when it returns. Turn it on from the menu, and set the order with Set Up Device Priority….
+- Reorder devices by dragging them or with the arrow buttons. Devices that aren't connected can be ranked ahead of time (tick Show disconnected devices) or forgotten.
+- A device you pick from the menu still wins until you disconnect it; then the priority list takes over again.
+- Optional, for input and output separately: when your top-ranked device disconnects, LockAudio can mute the device it falls back to, so nothing plays through your speakers or listens through another mic until it's back.
+
+### Changed
+
+- Updated the Sparkle update framework to 2.10.1.
+
 ## 2.2.0 - 11-10-2026
 
 ### Added
