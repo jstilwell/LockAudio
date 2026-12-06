@@ -21,6 +21,8 @@ static int failures = 0;
 @property (nonatomic) AudioDeviceID builtIn;                              // used when it's in the device list
 @property (nonatomic, copy) NSSet<NSNumber *> *mutableIDs;                // devices whose mute can be set
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *mutedIDs;         // devices currently muted
+@property (nonatomic) OSStatus muteError;                                 // returned by setMuted: when non-zero
+@property (nonatomic) BOOL muteAppliesDespiteError;                       // partial failure: some channels changed
 @end
 
 @implementation FakeLock
@@ -34,8 +36,9 @@ static int failures = 0;
 - (OSStatus)setMuted:(BOOL)muted device:(AudioDeviceID)deviceID
 {
     if (!self.mutedIDs) { self.mutedIDs = [NSMutableSet set]; }
+    if (self.muteError != noErr && !self.muteAppliesDespiteError) { return self.muteError; }
     if (muted) { [self.mutedIDs addObject:@(deviceID)]; } else { [self.mutedIDs removeObject:@(deviceID)]; }
-    return noErr;
+    return self.muteError;
 }
 - (BOOL)readCurrentDefaultDevice:(AudioDeviceID *)deviceID
 {
@@ -599,6 +602,59 @@ static void testRecordedDeviceNotReMutedAfterRelaunch(void)
     CHECK([lock.mutedByLockUIDs isEqualToArray:(@[ @"uid-air" ])]);
 }
 
+// A rejected mute isn't "engaged": the next pass tries again.
+static void testFailedMuteIsRetried(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObjects:@3, @4, nil];
+    lock.muteError = kAudioHardwareUnspecifiedError;
+    DEVICES(3, 4);
+    CHECK(!step(lock, d, n));
+    CHECK(lock.muteEngagedUID == nil);
+    lock.muteError = noErr;
+    CHECK(step(lock, d, n));
+    CHECK([lock.mutedIDs containsObject:@3]);
+}
+
+// Some channels muted, one rejected: still recorded, so it gets unmuted later.
+static void testPartialMuteIsRecorded(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObjects:@3, @4, nil];
+    lock.muteError = kAudioHardwareUnspecifiedError;
+    lock.muteAppliesDespiteError = YES;
+    DEVICES(3, 4);
+    step(lock, d, n);
+    CHECK([lock.mutedByLockUIDs isEqualToArray:(@[ @"uid-air" ])]);
+}
+
+// Quitting keeps the record of a device the user unmuted by hand, so the next
+// launch doesn't mute it again; a device still muted is unmuted on quit.
+static void testQuitKeepsHandUnmutedRecord(void)
+{
+    FakeLock *lock = mutedAirLock();
+    [lock.mutedIDs removeObject:@3];
+    DEVICES(3, 4);
+    [lock releaseMuteForQuitInDevices:d count:n];
+    CHECK([lock.mutedByLockUIDs isEqualToArray:(@[ @"uid-air" ])]);
+
+    FakeLock *relaunched = muteLock();
+    relaunched.mutableIDs = lock.mutableIDs;
+    relaunched.mutedIDs = lock.mutedIDs;
+    relaunched.mutedByLockUIDs = lock.mutedByLockUIDs;
+    CHECK(!step(relaunched, d, n));
+    CHECK(![relaunched.mutedIDs containsObject:@3]);
+}
+
+static void testQuitUnmutesStillMuted(void)
+{
+    FakeLock *lock = mutedAirLock();
+    DEVICES(3, 4);
+    [lock releaseMuteForQuitInDevices:d count:n];
+    CHECK(![lock.mutedIDs containsObject:@3]);
+    CHECK(lock.mutedByLockUIDs.count == 0);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -644,6 +700,10 @@ int main(void)
         testDisconnectedMutedDeviceStaysRecorded();
         testReleaseUnmutesConnected();
         testRecordedDeviceNotReMutedAfterRelaunch();
+        testFailedMuteIsRetried();
+        testPartialMuteIsRecorded();
+        testQuitKeepsHandUnmutedRecord();
+        testQuitUnmutesStillMuted();
     }
     printf(failures == 0 ? "AudioLock tests passed\n" : "%d check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;

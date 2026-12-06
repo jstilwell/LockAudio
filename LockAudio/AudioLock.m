@@ -68,6 +68,7 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     NSString *_mutedByLockKey;
     NSMutableDictionary<NSNumber *, NSNumber *> *_participationCache;
     NSMutableArray<NSDate *> *_recentForces;
+    NSString *_failedMuteUID; // a mute that was rejected; retried on the next pass
 }
 
 
@@ -889,6 +890,8 @@ static const NSTimeInterval kContestedBackoff = 60.0;
 #pragma mark - Mute when primary away
 
 // Mute elements that can be set: the main element, else channels 1–8.
+// shortcut: channels 1–8 only; upgrade to the stream channel count if a device
+// with more channels and no main-element mute shows up.
 - (NSArray<NSNumber *> *)settableMuteElementsForDevice:(AudioDeviceID)deviceID
 {
     AudioObjectPropertyAddress address = { kAudioDevicePropertyMute, self.streamScope, kAudioObjectPropertyElementMain };
@@ -944,8 +947,13 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     return result;
 }
 
-// Unmutes recorded devices that are connected, except `keepUID`.
-- (void)unmuteRecordedInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices except:(nullable NSString *)keepUID
+// Unmutes recorded devices that are connected, except `keepUID`. With
+// `keepUnmuted`, a recorded device that's already unmuted (by hand) keeps its
+// record instead of being cleared.
+- (void)unmuteRecordedInDevices:(const AudioDeviceID *)devices
+                          count:(int)numberOfDevices
+                         except:(nullable NSString *)keepUID
+                    keepUnmuted:(BOOL)keepUnmuted
 {
     if (_mutedByLockUIDs.count == 0) {
         return;
@@ -953,7 +961,8 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     NSMutableArray *remaining = [_mutedByLockUIDs mutableCopy];
     for (int index = 0; index < numberOfDevices; index++) {
         NSString *uid = [self uidForDevice:devices[index]];
-        if (uid == nil || ![remaining containsObject:uid] || [uid isEqualToString:keepUID]) {
+        if (uid == nil || ![remaining containsObject:uid] || [uid isEqualToString:keepUID]
+            || (keepUnmuted && ![self isDeviceMuted:devices[index]])) {
             continue;
         }
         OSStatus status = [self setMuted:NO device:devices[index]];
@@ -975,33 +984,53 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     BOOL mutedNow = NO;
     if (_muteWanted && _forcedUID != nil) {
         if (![_forcedUID isEqualToString:_muteEngagedUID]) {
-            _muteEngagedUID = [_forcedUID copy];
-            // Already recorded means LockAudio muted it before; if it's unmuted
-            // now, the user did that (maybe before a relaunch), so leave it.
-            if (![_mutedByLockUIDs containsObject:_forcedUID] && ![self isDeviceMuted:_forcedID]) {
+            BOOL retry = [_forcedUID isEqualToString:_failedMuteUID];
+            if (!retry && ([_mutedByLockUIDs containsObject:_forcedUID] || [self isDeviceMuted:_forcedID])) {
+                // Already muted, or recorded from earlier and unmuted since:
+                // the user did that (maybe before a relaunch), so leave it.
+                _muteEngagedUID = [_forcedUID copy];
+            } else {
                 OSStatus status = [self setMuted:YES device:_forcedID];
-                if (status == noErr) {
-                    LADebug("%{public}@ primary away; muted %{public}@", self.directionName, _forcedName);
+                // Record even a rejected or partial mute: some channels may have
+                // changed, and an unmute of an unmuted device is harmless.
+                if (![_mutedByLockUIDs containsObject:_forcedUID]) {
                     _mutedByLockUIDs = [_mutedByLockUIDs arrayByAddingObject:_forcedUID];
                     [self savePriorityToDefaults];
+                }
+                if (status == noErr) {
+                    LADebug("%{public}@ primary away; muted %{public}@", self.directionName, _forcedName);
+                    _muteEngagedUID = [_forcedUID copy];
+                    _failedMuteUID = nil;
                     mutedNow = YES;
                 } else {
                     LAError("%{public}@ mute of %{public}@ failed: OSStatus %d", self.directionName, _forcedName, (int)status);
+                    _failedMuteUID = [_forcedUID copy];
                 }
             }
         }
     } else {
         _muteEngagedUID = nil;
+        _failedMuteUID = nil;
     }
-    [self unmuteRecordedInDevices:devices count:numberOfDevices except:_muteEngagedUID];
+    // Never unmute the device that's meant to be muted right now.
+    [self unmuteRecordedInDevices:devices count:numberOfDevices
+                           except:(_muteWanted ? _forcedUID : nil) keepUnmuted:NO];
     return mutedNow;
 }
 
 - (void)releaseMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices
 {
     _muteEngagedUID = nil;
+    _failedMuteUID = nil;
     _muteWanted = NO;
-    [self unmuteRecordedInDevices:devices count:numberOfDevices except:nil];
+    [self unmuteRecordedInDevices:devices count:numberOfDevices except:nil keepUnmuted:NO];
+}
+
+- (void)releaseMuteForQuitInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices
+{
+    _muteEngagedUID = nil;
+    _failedMuteUID = nil;
+    [self unmuteRecordedInDevices:devices count:numberOfDevices except:nil keepUnmuted:YES];
 }
 
 @end

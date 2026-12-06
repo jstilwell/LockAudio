@@ -260,6 +260,10 @@ extern NSString * const AudioLockPriorityNameKey;  // @"name": last-seen display
 /// (option, priority, or lock switched off; app quitting).
 - (void)releaseMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices;
 
+/// Like releaseMuteInDevices:count:, for quitting: a recorded device the user
+/// already unmuted keeps its record, so the next launch doesn't mute it again.
+- (void)releaseMuteForQuitInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices;
+
 /// Sets forcedID / forcedUID / forcedName / forcedDeviceAvailable to the
 /// target: the override device while it's connected (otherwise the override is
 /// cleared), else the highest-ranked connected entry. Appends unseen devices as
