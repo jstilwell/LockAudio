@@ -244,3 +244,50 @@ priority off keeps the current device.
   menu items to `src/lib/components/demo/LockMenu.svelte`, and a feature card
   or hero copy for priority lists in `src/routes/+page.svelte`. Use the Svelte
   MCP; commit to that repo separately.
+
+## Addendum: mute when the primary device disconnects (2026-12-06)
+
+**Intent:** some users want silence, not a fallback device, when their main
+device drops: no sound suddenly playing from the speakers, no mic suddenly
+picking up the room. macOS always has a default device, so "no device" means
+muting the fallback.
+
+**Decided with the user:**
+
+- Each tab of the priority window gets a checkbox, off by default:
+  "Mute input if primary device disconnects" / "Mute output if primary device
+  disconnects". Persisted per direction. Only acts while Device Priority is on.
+- "Primary" is the device ranked #1 in that list.
+- When #1 is disconnected (and no menu override is active), the lock moves to
+  the highest-ranked connected device **that can be muted** (skipping ones like
+  the RØDECaster that can't) and mutes it. When #1 reconnects, the lock goes
+  back to it and the muted device is unmuted.
+- If no connected device can be muted, the lock uses its normal target and the
+  menu says it couldn't mute.
+- A menu pick is never muted; picking a device while muted unmutes.
+- If the user unmutes by hand while #1 is away, LockAudio leaves it alone and
+  only mutes again the next time #1 disconnects.
+- LockAudio only unmutes devices it muted itself (a device the user had already
+  muted stays muted). The muted device's UID is persisted, so a quit or crash
+  is put right on the next launch; quitting unmutes too.
+- While muted, the menu shows a greyed row "Input muted until <name>
+  reconnects", and one notification is posted when it mutes (if that
+  direction's notifications are on).
+
+**Approach:** the device's own mute control (`kAudioDevicePropertyMute`, on
+the main element or else each channel). Rejected: volume to zero (moves the
+user's volume slider and needs the old level restored) and a silent virtual
+device (needs a system audio driver installed).
+
+**Shape (builder's call within this):** `AudioLock` owns the per-direction
+setting (`InputMuteWhenPrimaryAway` / `OutputMuteWhenPrimaryAway`), the
+persisted UID it muted (`InputMutedByLock` / `OutputMutedByLock`),
+mute capability and mute/unmute calls, and target selection (which device, and
+whether it should be muted), unit-tested through `FakeLock`. `AppDelegate`
+applies the mute after forcing, unmutes on recovery, override, launch
+reconciliation, and quit, and renders the menu row.
+
+**Tests:** top connected → no mute; top gone → highest mutable connected
+device chosen and marked to mute, unmutable ones skipped; none mutable →
+normal target, not muted; override → never muted; setting off → 2.2-priority
+behavior unchanged.
