@@ -13,11 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface PriorityWindowController : NSWindowController
 
-/// `onChange` runs after every reorder or forget; AppDelegate passes
-/// enforceLocks so the new order applies immediately.
+/// `onChange` runs after every reorder or forget with the edited lock;
+/// AppDelegate re-enforces so the new order applies immediately.
 - (instancetype)initWithInputLock:(AudioLock *)inputLock
                        outputLock:(AudioLock *)outputLock
-                         onChange:(void (^)(void))onChange;
+                         onChange:(void (^)(AudioLock *lock))onChange;
 
 /// Re-matches both lists against the connected devices and redraws. Does
 /// nothing while CoreAudio can't be queried, so the last state stays shown.

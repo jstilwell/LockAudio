@@ -931,7 +931,11 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
         __weak typeof( self ) weakSelf = self;
         priorityWindow = [ [ PriorityWindowController alloc ] initWithInputLock : inputLock
                                                                      outputLock : outputLock
-                                                                       onChange : ^{ [ weakSelf enforceLocks ]; } ];
+                                                                       onChange : ^( AudioLock *lock ) {
+            // A list edit is deliberate, like a menu pick: stop any back-off.
+            [ lock resetContention ];
+            [ weakSelf enforceLocks ];
+        } ];
     }
     [ priorityWindow reloadDevices ];
     [ self activateApp ];

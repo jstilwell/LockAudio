@@ -752,6 +752,10 @@ static const NSTimeInterval kContestedBackoff = 60.0;
         return;
     }
 
+    if (dropRow == row || dropRow == row + 1) {
+        return; // dropped where it was: not a reorder, so the override stands
+    }
+
     NSMutableArray *moved = blocks[row];
     [blocks removeObjectAtIndex:row];
     [blocks insertObject:moved atIndex:(dropRow > row ? dropRow - 1 : dropRow)];
@@ -803,9 +807,18 @@ static const NSTimeInterval kContestedBackoff = 60.0;
 - (void)seedPriorityInDevices:(const AudioDeviceID *)devices
                         count:(int)numberOfDevices
 {
+    NSMutableArray *list = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+
     AudioDeviceID first = kAudioDeviceUnknown;
     if (self.hasSelection && [self resolveForcedDeviceInDevices:devices count:numberOfDevices]) {
         first = _forcedID;
+    } else if (self.hasSelection && _forcedUID != nil) {
+        // The locked device is unplugged right now: it still goes first, so it
+        // takes over again when it's back (as it would have without priority).
+        [list addObject:@{ AudioLockPriorityUIDKey: _forcedUID,
+                           AudioLockPriorityNameKey: _forcedName ?: _forcedUID }];
+        [seen addObject:_forcedUID];
     } else {
         [self readCurrentDefaultDevice:&first];
     }
@@ -816,8 +829,6 @@ static const NSTimeInterval kContestedBackoff = 60.0;
         [order addObject:@(devices[index])];
     }
 
-    NSMutableArray *list = [NSMutableArray array];
-    NSMutableSet *seen = [NSMutableSet set];
     for (NSNumber *number in order) {
         AudioDeviceID deviceID = number.unsignedIntValue;
         BOOL connected = NO;

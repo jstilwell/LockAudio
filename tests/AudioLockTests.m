@@ -390,6 +390,32 @@ static void testSeedUsesCurrentDefaultWithoutSelection(void)
     CHECK([listUIDs(lock) isEqualToArray:(@[ @"uid-11", @"uid-10", @"uid-12" ])]);
 }
 
+// 2.2 users locked to a device that's unplugged when they first turn priority on.
+static void testSeedKeepsDisconnectedLockedDevice(void)
+{
+    FakeLock *lock = lockedTo(42, @"uid-usb", @"USB Mic");
+    lock.uids = @{ @10: @"uid-10", @11: @"uid-11" };
+    lock.names = @{ @10: @"Ten", @11: @"Eleven" };
+    lock.builtIn = 10;
+    lock.currentDefault = 11;
+    const AudioDeviceID devices[] = { 10, 11 };
+    [lock seedPriorityInDevices:devices count:2];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"uid-usb", @"uid-10", @"uid-11" ])]);
+    CHECK([lock.priorityList[0][AudioLockPriorityNameKey] isEqualToString:@"USB Mic"]);
+}
+
+// Dropping a row where it already was isn't a reorder.
+static void testNoOpMoveKeepsOverride(void)
+{
+    NSIndexSet *all = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 3)];
+    FakeLock *lock = priorityLock(entries(@[ @"A", @"B", @"C" ]));
+    lock.priorityOverride = YES;
+    [lock movePriorityRow:1 toRow:1 visibleIndexes:all];
+    [lock movePriorityRow:1 toRow:2 visibleIndexes:all];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"A", @"B", @"C" ])]);
+    CHECK(lock.priorityOverride);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -420,6 +446,8 @@ int main(void)
         testNewDeviceDoesNotBeatBuiltIn();
         testSeedOrder();
         testSeedUsesCurrentDefaultWithoutSelection();
+        testSeedKeepsDisconnectedLockedDevice();
+        testNoOpMoveKeepsOverride();
     }
     printf(failures == 0 ? "AudioLock tests passed\n" : "%d check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;

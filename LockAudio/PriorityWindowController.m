@@ -16,7 +16,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
 {
     AudioLock *_inputLock;
     AudioLock *_outputLock;
-    void (^_onChange)(void);
+    void (^_onChange)(AudioLock *);
     NSSegmentedControl *_directionControl;
     NSTableView *_tableView;
     NSButton *_showDisconnectedCheckbox;
@@ -29,7 +29,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
 
 - (instancetype)initWithInputLock:(AudioLock *)inputLock
                        outputLock:(AudioLock *)outputLock
-                         onChange:(void (^)(void))onChange
+                         onChange:(void (^)(AudioLock *lock))onChange
 {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 420, 360)
                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
@@ -88,7 +88,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     _showDisconnectedCheckbox.state = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefShowDisconnectedPriorityDevices]
         ? NSControlStateValueOn : NSControlStateValueOff;
 
-    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Drag to reorder. Each lock uses the highest device that’s connected."];
+    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Drag to reorder. When Device Priority is on, each lock uses the highest device that’s connected."];
     hint.textColor = [NSColor secondaryLabelColor];
     hint.font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
 
@@ -182,12 +182,30 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     return NSNotFound;
 }
 
-- (void)listChanged
+- (void)listChangedForLock:(AudioLock *)lock
 {
+    // The old matches no longer line up with the edited list. Rebuild from the
+    // list itself first, so a reload that can't reach CoreAudio leaves no
+    // out-of-range rows behind.
+    _matches = @{};
+    [self rebuildRows];
     [self reloadDevices];
     if (_onChange) {
-        _onChange();
+        _onChange(lock);
     }
+}
+
+// Moves the entry with `uid` by one visible row (keyboard/VoiceOver path).
+- (BOOL)moveEntryWithUID:(NSString *)uid by:(NSInteger)delta
+{
+    NSUInteger row = [self rowForUID:uid];
+    if (row == NSNotFound || (delta < 0 && row == 0) || (delta > 0 && row + 1 >= _rows.count)) {
+        return NO;
+    }
+    AudioLock *lock = self.currentLock;
+    [lock movePriorityRow:row toRow:(delta < 0 ? row - 1 : row + 2) visibleIndexes:self.visibleIndexes];
+    [self listChangedForLock:lock];
+    return YES;
 }
 
 #pragma mark - Actions
@@ -219,7 +237,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
         NSUInteger current = [[lock.priorityList valueForKey:AudioLockPriorityUIDKey] indexOfObject:uid];
         if (current != NSNotFound) {
             [lock forgetPriorityEntryAtIndex:current];
-            [self listChanged];
+            [self listChangedForLock:lock];
         }
     };
 
@@ -304,6 +322,33 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     cell.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     cell.spacing = 8;
     cell.edgeInsets = NSEdgeInsetsMake(0, 4, 0, 6);
+
+    // Dragging is mouse-only, so VoiceOver and keyboard users reorder and
+    // forget through the row's actions.
+    cell.accessibilityElement = YES;
+    cell.accessibilityRole = NSAccessibilityGroupRole;
+    cell.accessibilityLabel = [NSString stringWithFormat:@"%ld, %@, %@%@", (long)row + 1, entry[AudioLockPriorityNameKey],
+                               connected ? @"connected" : @"not connected", inUse ? @", in use" : @""];
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray *actions = [NSMutableArray array];
+    if (row > 0) {
+        [actions addObject:[[NSAccessibilityCustomAction alloc] initWithName:@"Move Up" handler:^BOOL{
+            return [weakSelf moveEntryWithUID:uid by:-1];
+        }]];
+    }
+    if ((NSUInteger)row + 1 < _rows.count) {
+        [actions addObject:[[NSAccessibilityCustomAction alloc] initWithName:@"Move Down" handler:^BOOL{
+            return [weakSelf moveEntryWithUID:uid by:1];
+        }]];
+    }
+    if (!connected) {
+        NSButton *trash = (NSButton *)views.lastObject;
+        [actions addObject:[[NSAccessibilityCustomAction alloc] initWithName:@"Forget" handler:^BOOL{
+            [weakSelf forgetClicked:trash];
+            return YES;
+        }]];
+    }
+    cell.accessibilityCustomActions = actions;
     return cell;
 }
 
@@ -340,8 +385,9 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     if (fromRow == NSNotFound || dropRow < 0 || (NSUInteger)dropRow > _rows.count) {
         return NO;
     }
-    [self.currentLock movePriorityRow:fromRow toRow:(NSUInteger)dropRow visibleIndexes:self.visibleIndexes];
-    [self listChanged];
+    AudioLock *lock = self.currentLock;
+    [lock movePriorityRow:fromRow toRow:(NSUInteger)dropRow visibleIndexes:self.visibleIndexes];
+    [self listChangedForLock:lock];
     return YES;
 }
 
