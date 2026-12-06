@@ -37,6 +37,10 @@ typedef NS_ENUM(NSUInteger, AudioLockStatus) {
     AudioLockStatusContested,  // Backing off: another app keeps changing it.
 };
 
+/// Keys of a priority-list entry (an NSDictionary of strings).
+extern NSString * const AudioLockPriorityUIDKey;   // @"uid": CoreAudio device UID
+extern NSString * const AudioLockPriorityNameKey;  // @"name": last-seen display name
+
 @interface AudioLock : NSObject
 
 /// The direction this lock controls.
@@ -190,6 +194,39 @@ typedef NS_ENUM(NSUInteger, AudioLockStatus) {
 
 /// Sets the system's default device for this direction. Returns the OSStatus.
 - (OSStatus)applyForce:(AudioDeviceID)deviceID;
+
+#pragma mark - Device priority
+
+/// Ranked devices for this direction, best first. Each entry has
+/// AudioLockPriorityUIDKey and AudioLockPriorityNameKey. Persisted under
+/// InputPriority / OutputPriority and loaded by -loadFromDefaults.
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *priorityList;
+
+/// Persisted (Input/OutputPriorityOverride): the forced device is a menu pick
+/// that outranks the list while it stays connected.
+@property (nonatomic) BOOL priorityOverride;
+
+/// Writes priorityList and priorityOverride to NSUserDefaults.
+- (void)savePriorityToDefaults;
+
+/// Matches entries to connected participating devices (by UID, then by exact
+/// name for entries whose UID isn't connected, re-keying them), refreshes
+/// stored names, then appends unseen devices at the bottom. Returns
+/// @(AudioDeviceID) per entry, aligned with priorityList after appending;
+/// kAudioDeviceUnknown where an entry isn't connected.
+- (NSArray<NSNumber *> *)matchPriorityListInDevices:(const AudioDeviceID *)devices
+                                              count:(int)numberOfDevices;
+
+/// Removes one entry; the rest keep their order.
+- (void)forgetPriorityEntryAtIndex:(NSUInteger)index;
+
+/// Table-style move. `row` and `dropRow` count visible rows only; dropRow is
+/// the insertion point (0…visible count). Hidden entries travel with the
+/// visible entry they follow; hidden entries before the first visible one stay
+/// in front. Clears priorityOverride (reordering is a newer, deliberate choice).
+- (void)movePriorityRow:(NSUInteger)row
+                  toRow:(NSUInteger)dropRow
+         visibleIndexes:(NSIndexSet *)visibleIndexes;
 
 @end
 

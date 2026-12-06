@@ -34,6 +34,14 @@ static NSString* const kPrefOutputNotificationsEnabled = @"OutputNotificationsEn
 static NSString* const kPrefShowOutputOptions = @"ShowOutputOptions";
 static NSString* const kPrefOutputPaused = @"OutputPaused";
 
+static NSString* const kPrefInputPriority = @"InputPriority";
+static NSString* const kPrefOutputPriority = @"OutputPriority";
+static NSString* const kPrefInputPriorityOverride = @"InputPriorityOverride";
+static NSString* const kPrefOutputPriorityOverride = @"OutputPriorityOverride";
+
+NSString * const AudioLockPriorityUIDKey = @"uid";
+NSString * const AudioLockPriorityNameKey = @"name";
+
 // Contention: this many forces inside the window means another app is setting
 // the default device right back, so stop fighting it for a while. Ordinary
 // churn (AirPods settling after connect) stays well under this.
@@ -50,6 +58,8 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     NSString *_notificationsKey;
     NSString *_enabledKey;
     NSString *_pausedKey;
+    NSString *_priorityKey;
+    NSString *_priorityOverrideKey;
     NSMutableDictionary<NSNumber *, NSNumber *> *_participationCache;
     NSMutableArray<NSDate *> *_recentForces;
 }
@@ -67,6 +77,9 @@ static const NSTimeInterval kContestedBackoff = 60.0;
         _notificationsKey = isInput ? kPrefInputNotificationsEnabled : kPrefOutputNotificationsEnabled;
         _enabledKey = isInput ? kPrefShowInputOptions : kPrefShowOutputOptions;
         _pausedKey = isInput ? kPrefInputPaused : kPrefOutputPaused;
+        _priorityKey = isInput ? kPrefInputPriority : kPrefOutputPriority;
+        _priorityOverrideKey = isInput ? kPrefInputPriorityOverride : kPrefOutputPriorityOverride;
+        _priorityList = @[];
         _forcedID = UINT32_MAX;
         _forcedName = nil;
         _forcedUID = nil;
@@ -254,6 +267,20 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     _forcedID = (AudioDeviceID)savedId;
     _forcedName = [prefs stringForKey:_defaultsNameKey];
     _forcedUID = [prefs stringForKey:_defaultsUIDKey];
+
+    // Drop anything malformed rather than trust a hand-edited plist.
+    NSMutableArray *list = [NSMutableArray array];
+    for (id item in [prefs arrayForKey:_priorityKey]) {
+        if ([item isKindOfClass:[NSDictionary class]]
+            && [item[AudioLockPriorityUIDKey] isKindOfClass:[NSString class]]) {
+            NSString *name = [item[AudioLockPriorityNameKey] isKindOfClass:[NSString class]]
+                ? item[AudioLockPriorityNameKey] : item[AudioLockPriorityUIDKey];
+            [list addObject:@{ AudioLockPriorityUIDKey: item[AudioLockPriorityUIDKey],
+                               AudioLockPriorityNameKey: name }];
+        }
+    }
+    _priorityList = list;
+    _priorityOverride = [prefs boolForKey:_priorityOverrideKey];
 }
 
 - (void)saveToDefaults
@@ -600,6 +627,142 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     }
 
     return NO;
+}
+
+#pragma mark - Device priority
+
+- (void)savePriorityToDefaults
+{
+    NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
+    [prefs setObject:_priorityList forKey:_priorityKey];
+    [prefs setBool:_priorityOverride forKey:_priorityOverrideKey];
+}
+
+- (NSArray<NSNumber *> *)matchPriorityListInDevices:(const AudioDeviceID *)devices
+                                              count:(int)numberOfDevices
+{
+    NSMutableArray<NSDictionary *> *list = [_priorityList mutableCopy];
+    NSMutableArray<NSNumber *> *matches = [NSMutableArray array];
+    for (NSUInteger i = 0; i < list.count; i++) {
+        [matches addObject:@(kAudioDeviceUnknown)];
+    }
+    BOOL changed = NO;
+
+    // Read each participating device's UID and name once.
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    NSMutableArray *uids = [NSMutableArray array];
+    NSMutableArray *names = [NSMutableArray array];
+    for (int index = 0; index < numberOfDevices; index++) {
+        if (![self deviceParticipates:devices[index]]) {
+            continue;
+        }
+        [ids addObject:@(devices[index])];
+        [uids addObject:[self uidForDevice:devices[index]] ?: [NSNull null]];
+        [names addObject:[self nameForDevice:devices[index]] ?: [NSNull null]];
+    }
+    NSMutableIndexSet *claimed = [NSMutableIndexSet indexSet];
+
+    // 1. By UID.
+    for (NSUInteger e = 0; e < list.count; e++) {
+        NSUInteger d = [uids indexOfObject:list[e][AudioLockPriorityUIDKey]];
+        if (d != NSNotFound && ![claimed containsIndex:d]) {
+            matches[e] = ids[d];
+            [claimed addIndex:d];
+        }
+    }
+
+    // 2. By exact name for entries whose UID isn't connected, re-keying the
+    //    entry (a USB device without a serial number changes UID with port).
+    for (NSUInteger e = 0; e < list.count; e++) {
+        if (matches[e].unsignedIntValue != kAudioDeviceUnknown) {
+            continue;
+        }
+        for (NSUInteger d = 0; d < ids.count; d++) {
+            if ([claimed containsIndex:d] || uids[d] == [NSNull null]
+                || ![names[d] isEqual:list[e][AudioLockPriorityNameKey]]) {
+                continue;
+            }
+            LADebug("%{public}@ priority entry '%{public}@' re-keyed by name: %{public}@ -> %{public}@",
+                    self.directionName, names[d], list[e][AudioLockPriorityUIDKey], uids[d]);
+            list[e] = @{ AudioLockPriorityUIDKey: uids[d], AudioLockPriorityNameKey: names[d] };
+            matches[e] = ids[d];
+            [claimed addIndex:d];
+            changed = YES;
+            break;
+        }
+    }
+
+    // 3. Refresh stored names (AirPods rename themselves, for one).
+    for (NSUInteger e = 0; e < list.count; e++) {
+        NSUInteger d = [ids indexOfObject:matches[e]];
+        if (d != NSNotFound && names[d] != [NSNull null]
+            && ![names[d] isEqualToString:list[e][AudioLockPriorityNameKey]]) {
+            list[e] = @{ AudioLockPriorityUIDKey: list[e][AudioLockPriorityUIDKey], AudioLockPriorityNameKey: names[d] };
+            changed = YES;
+        }
+    }
+
+    // 4. Append unseen devices at the bottom. A device without a readable UID
+    //    can't be remembered, so it's skipped.
+    for (NSUInteger d = 0; d < ids.count; d++) {
+        if ([claimed containsIndex:d] || uids[d] == [NSNull null]) {
+            continue;
+        }
+        NSString *name = names[d] != [NSNull null] ? names[d] : uids[d];
+        [list addObject:@{ AudioLockPriorityUIDKey: uids[d], AudioLockPriorityNameKey: name }];
+        [matches addObject:ids[d]];
+        [claimed addIndex:d];
+        changed = YES;
+    }
+
+    if (changed) {
+        _priorityList = list;
+        [self savePriorityToDefaults];
+    }
+    return matches;
+}
+
+- (void)forgetPriorityEntryAtIndex:(NSUInteger)index
+{
+    if (index >= _priorityList.count) {
+        return;
+    }
+    NSMutableArray *list = [_priorityList mutableCopy];
+    [list removeObjectAtIndex:index];
+    _priorityList = list;
+    [self savePriorityToDefaults];
+}
+
+- (void)movePriorityRow:(NSUInteger)row
+                  toRow:(NSUInteger)dropRow
+         visibleIndexes:(NSIndexSet *)visibleIndexes
+{
+    // Each visible entry starts a block carrying the hidden entries after it;
+    // hidden entries before the first visible one are a fixed prefix.
+    NSMutableArray *prefix = [NSMutableArray array];
+    NSMutableArray<NSMutableArray *> *blocks = [NSMutableArray array];
+    for (NSUInteger i = 0; i < _priorityList.count; i++) {
+        if ([visibleIndexes containsIndex:i]) {
+            [blocks addObject:[NSMutableArray arrayWithObject:_priorityList[i]]];
+        } else {
+            [(blocks.lastObject ?: prefix) addObject:_priorityList[i]];
+        }
+    }
+    if (row >= blocks.count || dropRow > blocks.count) {
+        return;
+    }
+
+    NSMutableArray *moved = blocks[row];
+    [blocks removeObjectAtIndex:row];
+    [blocks insertObject:moved atIndex:(dropRow > row ? dropRow - 1 : dropRow)];
+
+    NSMutableArray *list = prefix;
+    for (NSArray *block in blocks) {
+        [list addObjectsFromArray:block];
+    }
+    _priorityList = list;
+    _priorityOverride = NO;
+    [self savePriorityToDefaults];
 }
 
 @end

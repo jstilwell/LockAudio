@@ -24,6 +24,7 @@ static int failures = 0;
 - (NSString *)uidForDevice:(AudioDeviceID)deviceID { return self.uids[@(deviceID)]; }
 - (NSString *)nameForDevice:(AudioDeviceID)deviceID { return self.names[@(deviceID)]; }
 - (void)saveToDefaults {} // keep the tests out of NSUserDefaults
+- (void)savePriorityToDefaults {}
 @end
 
 static FakeLock *lockedTo(AudioDeviceID deviceID, NSString *uid, NSString *name)
@@ -125,6 +126,152 @@ static void testContentionBacksOffOnEighthForce(void)
     CHECK([lock recordForceAttempt]);
 }
 
+#pragma mark - Priority lists
+
+static NSDictionary *entry(NSString *uid, NSString *name)
+{
+    return @{ AudioLockPriorityUIDKey: uid, AudioLockPriorityNameKey: name };
+}
+
+static NSArray<NSString *> *listUIDs(AudioLock *lock)
+{
+    return [lock.priorityList valueForKey:AudioLockPriorityUIDKey];
+}
+
+static FakeLock *priorityLock(NSArray *list)
+{
+    FakeLock *lock = lockedTo(UINT32_MAX, nil, nil);
+    lock.priorityList = list;
+    return lock;
+}
+
+static void testMatchesEntriesByUID(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-mic", @"Mic"), entry(@"uid-air", @"AirPods") ]);
+    lock.uids = @{ @10: @"uid-air", @11: @"uid-mic" };
+    lock.names = @{ @10: @"AirPods", @11: @"Mic" };
+    const AudioDeviceID devices[] = { 10, 11 };
+    NSArray *matches = [lock matchPriorityListInDevices:devices count:2];
+    CHECK([matches isEqualToArray:(@[ @11, @10 ])]);
+}
+
+static void testDisconnectedEntryMatchesUnknown(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-mic", @"Mic") ]);
+    lock.uids = @{ @11: @"uid-other" };
+    lock.names = @{ @11: @"Other" };
+    const AudioDeviceID devices[] = { 11 };
+    NSArray *matches = [lock matchPriorityListInDevices:devices count:1];
+    CHECK([matches[0] isEqual:@(kAudioDeviceUnknown)]);
+}
+
+// A USB device without a serial number gets a new UID on another port.
+static void testNameFallbackRekeysEntry(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-old", @"USB Mic") ]);
+    lock.uids = @{ @12: @"uid-new" };
+    lock.names = @{ @12: @"USB Mic" };
+    const AudioDeviceID devices[] = { 12 };
+    NSArray *matches = [lock matchPriorityListInDevices:devices count:1];
+    CHECK([matches[0] isEqual:@12]);
+    CHECK(lock.priorityList.count == 1);
+    CHECK([lock.priorityList[0][AudioLockPriorityUIDKey] isEqualToString:@"uid-new"]);
+}
+
+static void testNameFallbackSkipsClaimedDevice(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-a", @"USB Mic"), entry(@"uid-gone", @"USB Mic") ]);
+    lock.uids = @{ @12: @"uid-a" };
+    lock.names = @{ @12: @"USB Mic" };
+    const AudioDeviceID devices[] = { 12 };
+    NSArray *matches = [lock matchPriorityListInDevices:devices count:1];
+    CHECK([matches isEqualToArray:(@[ @12, @(kAudioDeviceUnknown) ])]);
+    CHECK([lock.priorityList[1][AudioLockPriorityUIDKey] isEqualToString:@"uid-gone"]);
+}
+
+static void testRefreshesStoredName(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-air", @"AirPods") ]);
+    lock.uids = @{ @10: @"uid-air" };
+    lock.names = @{ @10: @"AirPods Pro" };
+    const AudioDeviceID devices[] = { 10 };
+    [lock matchPriorityListInDevices:devices count:1];
+    CHECK([lock.priorityList[0][AudioLockPriorityNameKey] isEqualToString:@"AirPods Pro"]);
+}
+
+static void testAppendsUnseenDeviceAtBottom(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-mic", @"Mic") ]);
+    lock.uids = @{ @10: @"uid-mic", @11: @"uid-new" };
+    lock.names = @{ @10: @"Mic", @11: @"New" };
+    const AudioDeviceID devices[] = { 11, 10 };
+    NSArray *matches = [lock matchPriorityListInDevices:devices count:2];
+    CHECK(lock.priorityList.count == 2);
+    CHECK([lock.priorityList[1][AudioLockPriorityUIDKey] isEqualToString:@"uid-new"]);
+    CHECK([lock.priorityList[1][AudioLockPriorityNameKey] isEqualToString:@"New"]);
+    CHECK([matches isEqualToArray:(@[ @10, @11 ])]);
+}
+
+static void testSkipsDevicesWithoutUIDOrOtherDirection(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-mic", @"Mic") ]);
+    lock.uids = @{ @10: @"uid-mic", @12: @"uid-speaker" };
+    lock.names = @{ @10: @"Mic", @11: @"Virtual", @12: @"Speaker" };
+    lock.otherDirection = [NSSet setWithObject:@12];
+    const AudioDeviceID devices[] = { 10, 11, 12 };
+    NSArray *matches = [lock matchPriorityListInDevices:devices count:3];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"uid-mic" ])]);
+    CHECK([matches isEqualToArray:(@[ @10 ])]);
+}
+
+static void testForgetKeepsOrder(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"A", @"A"), entry(@"B", @"B"), entry(@"C", @"C") ]);
+    [lock forgetPriorityEntryAtIndex:1];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"A", @"C" ])]);
+}
+
+static NSArray *entries(NSArray<NSString *> *uids)
+{
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSString *uid in uids) {
+        [list addObject:entry(uid, uid)];
+    }
+    return list;
+}
+
+static void testMoveWithAllVisible(void)
+{
+    FakeLock *lock = priorityLock(entries(@[ @"A", @"B", @"C" ]));
+    lock.priorityOverride = YES;
+    [lock movePriorityRow:2 toRow:0 visibleIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 3)]];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"C", @"A", @"B" ])]);
+    CHECK(!lock.priorityOverride);
+}
+
+// Hidden (disconnected) entries travel with the visible entry they follow.
+static void testMoveCarriesHiddenEntries(void)
+{
+    NSMutableIndexSet *visible = [NSMutableIndexSet indexSetWithIndex:0];
+    [visible addIndex:2];
+    [visible addIndex:4];
+
+    FakeLock *lock = priorityLock(entries(@[ @"A", @"b", @"C", @"d", @"E" ]));
+    [lock movePriorityRow:2 toRow:0 visibleIndexes:visible];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"E", @"A", @"b", @"C", @"d" ])]);
+
+    lock = priorityLock(entries(@[ @"A", @"b", @"C", @"d", @"E" ]));
+    [lock movePriorityRow:0 toRow:3 visibleIndexes:visible];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"C", @"d", @"E", @"A", @"b" ])]);
+}
+
+static void testMoveKeepsLeadingHiddenInFront(void)
+{
+    FakeLock *lock = priorityLock(entries(@[ @"x", @"A", @"C" ]));
+    [lock movePriorityRow:1 toRow:0 visibleIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(1, 2)]];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"x", @"C", @"A" ])]);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -136,6 +283,17 @@ int main(void)
         testIgnoresDeviceInOtherDirection();
         testNothingChosenResolvesToNothing();
         testContentionBacksOffOnEighthForce();
+        testMatchesEntriesByUID();
+        testDisconnectedEntryMatchesUnknown();
+        testNameFallbackRekeysEntry();
+        testNameFallbackSkipsClaimedDevice();
+        testRefreshesStoredName();
+        testAppendsUnseenDeviceAtBottom();
+        testSkipsDevicesWithoutUIDOrOtherDirection();
+        testForgetKeepsOrder();
+        testMoveWithAllVisible();
+        testMoveCarriesHiddenEntries();
+        testMoveKeepsLeadingHiddenInFront();
     }
     printf(failures == 0 ? "AudioLock tests passed\n" : "%d check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;
