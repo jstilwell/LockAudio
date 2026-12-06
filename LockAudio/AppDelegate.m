@@ -939,8 +939,17 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     }
     [ priorityWindow reloadDevices ];
     [ self activateApp ];
+    NSWindow *window = priorityWindow.window;
+    if ( window.miniaturized )
+    {
+        [ window deminiaturize : nil ];
+    }
     [ priorityWindow showWindow : nil ];
-    [ priorityWindow.window makeKeyAndOrderFront : nil ];
+    [ window makeKeyAndOrderFront : nil ];
+    // Activation is only a request on macOS 14+ and is usually declined while
+    // the menu closes, which left the window behind the frontmost app with no
+    // Dock icon to get it back (see showAbout). Bring it forward regardless.
+    [ window orderFrontRegardless ];
 }
 
 

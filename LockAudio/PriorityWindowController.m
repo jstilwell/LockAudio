@@ -20,6 +20,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     NSSegmentedControl *_directionControl;
     NSTableView *_tableView;
     NSButton *_showDisconnectedCheckbox;
+    NSSegmentedControl *_moveControl;
     // Connected AudioDeviceID per list entry (kAudioDeviceUnknown if away),
     // from the last reloadDevices, keyed by direction.
     NSDictionary<NSNumber *, NSArray<NSNumber *> *> *_matches;
@@ -39,6 +40,9 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     window.title = @"Device Priority";
     window.releasedWhenClosed = NO;
     window.contentMinSize = NSMakeSize(340, 240);
+    // Reopening from the menu brings it to the current Space, not back to the
+    // Space it was opened on.
+    window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
 
     self = [super initWithWindow:window];
     if (self) {
@@ -72,7 +76,8 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     _tableView.dataSource = self;
     _tableView.delegate = self;
     _tableView.verticalMotionCanBeginDrag = YES;
-    _tableView.draggingDestinationFeedbackStyle = NSTableViewDraggingDestinationFeedbackStyleGap;
+    // A blue insertion line shows exactly where the row will land.
+    _tableView.draggingDestinationFeedbackStyle = NSTableViewDraggingDestinationFeedbackStyleRegular;
     [_tableView registerForDraggedTypes:@[ kPriorityRowType ]];
     [_tableView setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
     _tableView.accessibilityLabel = @"Device priority, best first";
@@ -88,11 +93,25 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     _showDisconnectedCheckbox.state = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefShowDisconnectedPriorityDevices]
         ? NSControlStateValueOn : NSControlStateValueOff;
 
-    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Drag to reorder. When Device Priority is on, each lock uses the highest device that’s connected."];
+    _moveControl = [NSSegmentedControl segmentedControlWithImages:@[
+                        [NSImage imageWithSystemSymbolName:@"chevron.up" accessibilityDescription:@"Move Up"],
+                        [NSImage imageWithSystemSymbolName:@"chevron.down" accessibilityDescription:@"Move Down"] ]
+                                                     trackingMode:NSSegmentSwitchTrackingMomentary
+                                                           target:self
+                                                           action:@selector(moveClicked:)];
+    _moveControl.segmentStyle = NSSegmentStyleSmallSquare;
+    [_moveControl setToolTip:@"Move the selected device up" forSegment:0];
+    [_moveControl setToolTip:@"Move the selected device down" forSegment:1];
+
+    NSStackView *controls = [NSStackView stackViewWithViews:@[ _moveControl, _showDisconnectedCheckbox ]];
+    controls.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    controls.distribution = NSStackViewDistributionEqualCentering;
+
+    NSTextField *hint = [NSTextField wrappingLabelWithString:@"Drag a device, or select it and use the arrows. When Device Priority is on, each lock uses the highest device that’s connected."];
     hint.textColor = [NSColor secondaryLabelColor];
     hint.font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
 
-    NSStackView *stack = [NSStackView stackViewWithViews:@[ _directionControl, scrollView, hint, _showDisconnectedCheckbox ]];
+    NSStackView *stack = [NSStackView stackViewWithViews:@[ _directionControl, scrollView, controls, hint ]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
     stack.spacing = 10;
@@ -109,6 +128,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
         [_directionControl.centerXAnchor constraintEqualToAnchor:stack.centerXAnchor],
         [scrollView.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-40],
         [hint.widthAnchor constraintEqualToAnchor:scrollView.widthAnchor],
+        [controls.widthAnchor constraintEqualToAnchor:scrollView.widthAnchor],
     ]];
     [scrollView setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationVertical];
 }
@@ -158,8 +178,38 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
             [rows addObject:@(index)];
         }
     }
+    NSString *selected = self.selectedUID;
     _rows = rows;
     [_tableView reloadData];
+    [self selectUID:selected];
+}
+
+- (nullable NSString *)selectedUID
+{
+    NSInteger row = _tableView.selectedRow;
+    if (row < 0 || (NSUInteger)row >= _rows.count) {
+        return nil;
+    }
+    return self.currentLock.priorityList[_rows[(NSUInteger)row].unsignedIntegerValue][AudioLockPriorityUIDKey];
+}
+
+- (void)selectUID:(nullable NSString *)uid
+{
+    NSUInteger row = uid != nil ? [self rowForUID:uid] : NSNotFound;
+    if (row == NSNotFound) {
+        [_tableView deselectAll:nil];
+    } else {
+        [_tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+        [_tableView scrollRowToVisible:(NSInteger)row];
+    }
+    [self updateMoveControl];
+}
+
+- (void)updateMoveControl
+{
+    NSInteger row = _tableView.selectedRow;
+    [_moveControl setEnabled:row > 0 forSegment:0];
+    [_moveControl setEnabled:row >= 0 && (NSUInteger)row + 1 < _rows.count forSegment:1];
 }
 
 - (NSIndexSet *)visibleIndexes
@@ -182,7 +232,9 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     return NSNotFound;
 }
 
-- (void)listChangedForLock:(AudioLock *)lock
+// `selectUID` is captured by the caller before the edit: once the list has
+// changed, the table's selected row maps to a different entry.
+- (void)listChangedForLock:(AudioLock *)lock selecting:(nullable NSString *)selectUID
 {
     // The old matches no longer line up with the edited list. Rebuild from the
     // list itself first, so a reload that can't reach CoreAudio leaves no
@@ -193,6 +245,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     if (_onChange) {
         _onChange(lock);
     }
+    [self selectUID:selectUID];
 }
 
 // Moves the entry with `uid` by one visible row (keyboard/VoiceOver path).
@@ -204,14 +257,23 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     }
     AudioLock *lock = self.currentLock;
     [lock movePriorityRow:row toRow:(delta < 0 ? row - 1 : row + 2) visibleIndexes:self.visibleIndexes];
-    [self listChangedForLock:lock];
+    [self listChangedForLock:lock selecting:uid];
     return YES;
 }
 
 #pragma mark - Actions
 
+- (void)moveClicked:(NSSegmentedControl *)sender
+{
+    NSString *uid = self.selectedUID;
+    if (uid != nil) {
+        [self moveEntryWithUID:uid by:(sender.selectedSegment == 0 ? -1 : 1)];
+    }
+}
+
 - (void)directionChanged:(id)sender
 {
+    [_tableView deselectAll:nil];
     [self rebuildRows];
 }
 
@@ -236,8 +298,9 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
         // Look it up again: the list may have changed while the alert was up.
         NSUInteger current = [[lock.priorityList valueForKey:AudioLockPriorityUIDKey] indexOfObject:uid];
         if (current != NSNotFound) {
+            NSString *selected = self.selectedUID;
             [lock forgetPriorityEntryAtIndex:current];
-            [self listChangedForLock:lock];
+            [self listChangedForLock:lock selecting:selected];
         }
     };
 
@@ -352,6 +415,62 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     return cell;
 }
 
+- (void)tableViewSelectionDidChange:(NSNotification *)notification
+{
+    [self updateMoveControl];
+}
+
+// Drags show a labelled card for the device instead of a faint row snapshot.
+- (void)tableView:(NSTableView *)tableView
+  draggingSession:(NSDraggingSession *)session
+ willBeginAtPoint:(NSPoint)screenPoint
+    forRowIndexes:(NSIndexSet *)rowIndexes
+{
+    session.animatesToStartingPositionsOnCancelOrFail = YES;
+    CGFloat width = MAX(160, tableView.bounds.size.width - 24);
+    [session enumerateDraggingItemsWithOptions:0
+                                       forView:tableView
+                                       classes:@[ [NSPasteboardItem class] ]
+                                 searchOptions:@{}
+                                    usingBlock:^(NSDraggingItem *item, NSInteger index, BOOL *stop) {
+        NSString *uid = [(NSPasteboardItem *)item.item stringForType:kPriorityRowType];
+        NSUInteger listIndex = [[self.currentLock.priorityList valueForKey:AudioLockPriorityUIDKey] indexOfObject:uid];
+        if (listIndex == NSNotFound) {
+            return;
+        }
+        NSImage *image = [self dragImageForName:self.currentLock.priorityList[listIndex][AudioLockPriorityNameKey] width:width];
+        NSRect frame = item.draggingFrame;
+        [item setDraggingFrame:NSMakeRect(NSMinX(frame) + 12, NSMinY(frame), image.size.width, image.size.height) contents:image];
+    }];
+}
+
+- (NSImage *)dragImageForName:(NSString *)name width:(CGFloat)width
+{
+    return [NSImage imageWithSize:NSMakeSize(width, 30) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(rect, 1, 1) xRadius:7 yRadius:7];
+        [[NSColor controlBackgroundColor] setFill];
+        [card fill];
+        [[NSColor controlAccentColor] setStroke];
+        card.lineWidth = 1.5;
+        [card stroke];
+
+        NSImage *grip = [NSImage imageWithSystemSymbolName:@"line.3.horizontal" accessibilityDescription:nil];
+        NSImageSymbolConfiguration *tint = [NSImageSymbolConfiguration configurationWithHierarchicalColor:[NSColor secondaryLabelColor]];
+        [[grip imageWithSymbolConfiguration:tint] drawInRect:NSMakeRect(10, (NSHeight(rect) - 10) / 2, 14, 10)];
+
+        NSDictionary *attributes = @{ NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
+                                      NSForegroundColorAttributeName: [NSColor labelColor] };
+        NSSize textSize = [name sizeWithAttributes:attributes];
+        NSRect textRect = NSMakeRect(32, (NSHeight(rect) - textSize.height) / 2, NSWidth(rect) - 42, textSize.height);
+        NSMutableParagraphStyle *truncate = [[NSMutableParagraphStyle alloc] init];
+        truncate.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSMutableDictionary *drawAttributes = [attributes mutableCopy];
+        drawAttributes[NSParagraphStyleAttributeName] = truncate;
+        [name drawInRect:textRect withAttributes:drawAttributes];
+        return YES;
+    }];
+}
+
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)tableView pasteboardWriterForRow:(NSInteger)row
 {
     NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
@@ -387,7 +506,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     }
     AudioLock *lock = self.currentLock;
     [lock movePriorityRow:fromRow toRow:(NSUInteger)dropRow visibleIndexes:self.visibleIndexes];
-    [self listChangedForLock:lock];
+    [self listChangedForLock:lock selecting:uid];
     return YES;
 }
 
