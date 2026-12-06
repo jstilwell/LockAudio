@@ -19,6 +19,8 @@ static int failures = 0;
 @property (nonatomic, copy) NSSet<NSNumber *> *otherDirection;            // ids with no stream this way
 @property (nonatomic) AudioDeviceID currentDefault;                       // 0 = unreadable
 @property (nonatomic) AudioDeviceID builtIn;                              // used when it's in the device list
+@property (nonatomic, copy) NSSet<NSNumber *> *mutableIDs;                // devices whose mute can be set
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *mutedIDs;         // devices currently muted
 @end
 
 @implementation FakeLock
@@ -27,6 +29,14 @@ static int failures = 0;
 - (NSString *)nameForDevice:(AudioDeviceID)deviceID { return self.names[@(deviceID)]; }
 - (void)saveToDefaults {} // keep the tests out of NSUserDefaults
 - (void)savePriorityToDefaults {}
+- (BOOL)canMuteDevice:(AudioDeviceID)deviceID { return [self.mutableIDs containsObject:@(deviceID)]; }
+- (BOOL)isDeviceMuted:(AudioDeviceID)deviceID { return [self.mutedIDs containsObject:@(deviceID)]; }
+- (OSStatus)setMuted:(BOOL)muted device:(AudioDeviceID)deviceID
+{
+    if (!self.mutedIDs) { self.mutedIDs = [NSMutableSet set]; }
+    if (muted) { [self.mutedIDs addObject:@(deviceID)]; } else { [self.mutedIDs removeObject:@(deviceID)]; }
+    return noErr;
+}
 - (BOOL)readCurrentDefaultDevice:(AudioDeviceID *)deviceID
 {
     if (self.currentDefault == 0) { return NO; }
@@ -416,6 +426,179 @@ static void testNoOpMoveKeepsOverride(void)
     CHECK(lock.priorityOverride);
 }
 
+#pragma mark - Mute when primary away
+
+static FakeLock *muteLock(void)
+{
+    FakeLock *lock = rankedLock();
+    lock.muteWhenPrimaryAway = YES;
+    lock.mutedIDs = [NSMutableSet set];
+    return lock;
+}
+
+#define DEVICES(...) const AudioDeviceID d[] = { __VA_ARGS__ }; int n = (int)(sizeof(d) / sizeof(d[0]))
+
+static void testNoMuteWhenPrimaryConnected(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObject:@3];
+    DEVICES(1, 3);
+    CHECK([lock resolvePriorityTargetInDevices:d count:n]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-usb"]);
+    CHECK(!lock.muteWanted);
+}
+
+static void testMutesHighestMutableFallback(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObjects:@3, @4, nil];
+    DEVICES(2, 3, 4);
+    CHECK([lock resolvePriorityTargetInDevices:d count:n]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-air"]);
+    CHECK(lock.muteWanted);
+    CHECK(!lock.muteUnavailable);
+}
+
+static void testNoMutableFallbackUsesNormalTarget(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet set];
+    DEVICES(2, 4);
+    CHECK([lock resolvePriorityTargetInDevices:d count:n]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-liberty"]);
+    CHECK(!lock.muteWanted);
+    CHECK(lock.muteUnavailable);
+}
+
+static void testOverrideNeverMuted(void)
+{
+    FakeLock *lock = muteLock();
+    lock.forcedID = 2; lock.forcedUID = @"uid-liberty"; lock.forcedName = @"Liberty";
+    lock.priorityOverride = YES;
+    lock.mutableIDs = [NSSet setWithObject:@3];
+    DEVICES(2, 3);
+    CHECK([lock resolvePriorityTargetInDevices:d count:n]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-liberty"]);
+    CHECK(!lock.muteWanted);
+}
+
+static void testMuteSettingOffKeepsNormalTarget(void)
+{
+    FakeLock *lock = muteLock();
+    lock.muteWhenPrimaryAway = NO;
+    lock.mutableIDs = [NSSet setWithObject:@3];
+    DEVICES(2, 3);
+    CHECK([lock resolvePriorityTargetInDevices:d count:n]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-liberty"]);
+    CHECK(!lock.muteWanted);
+}
+
+// Resolves and reconciles in one step, the way enforcement does.
+static BOOL step(FakeLock *lock, const AudioDeviceID *devices, int count)
+{
+    [lock resolvePriorityTargetInDevices:devices count:count];
+    return [lock reconcileMuteInDevices:devices count:count];
+}
+
+static FakeLock *mutedAirLock(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObjects:@3, @4, nil];
+    const AudioDeviceID d[] = { 3, 4 };
+    step(lock, d, 2);
+    return lock;
+}
+
+static void testReconcileMutesOnceAndRecords(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObjects:@3, @4, nil];
+    DEVICES(3, 4);
+    CHECK(step(lock, d, n));
+    CHECK([lock.mutedIDs containsObject:@3]);
+    CHECK([lock.mutedByLockUIDs isEqualToArray:(@[ @"uid-air" ])]);
+    CHECK([lock.muteEngagedUID isEqualToString:@"uid-air"]);
+}
+
+static void testReconcileRespectsHandUnmute(void)
+{
+    FakeLock *lock = mutedAirLock();
+    [lock.mutedIDs removeObject:@3];
+    DEVICES(3, 4);
+    CHECK(!step(lock, d, n));
+    CHECK(![lock.mutedIDs containsObject:@3]);
+}
+
+static void testReconcileLeavesUserMutedDevice(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObjects:@3, @4, nil];
+    [lock.mutedIDs addObject:@3];
+    DEVICES(3, 4);
+    CHECK(!step(lock, d, n));
+    CHECK(lock.mutedByLockUIDs.count == 0);
+    const AudioDeviceID back[] = { 1, 3 };
+    step(lock, back, 2);
+    CHECK([lock.mutedIDs containsObject:@3]);
+}
+
+static void testRecoveryUnmutes(void)
+{
+    FakeLock *lock = mutedAirLock();
+    DEVICES(1, 3);
+    step(lock, d, n);
+    CHECK(![lock.mutedIDs containsObject:@3]);
+    CHECK(lock.mutedByLockUIDs.count == 0);
+    CHECK(lock.muteEngagedUID == nil);
+}
+
+static void testFallbackChangeMovesMute(void)
+{
+    FakeLock *lock = mutedAirLock();
+    const AudioDeviceID airGone[] = { 4 };
+    CHECK(step(lock, airGone, 1));
+    CHECK([lock.mutedIDs containsObject:@4]);
+    CHECK([lock.mutedByLockUIDs isEqualToArray:(@[ @"uid-air", @"uid-builtin" ])]);
+    DEVICES(1, 3, 4);
+    step(lock, d, n);
+    CHECK(![lock.mutedIDs containsObject:@3]);
+    CHECK(![lock.mutedIDs containsObject:@4]);
+    CHECK(lock.mutedByLockUIDs.count == 0);
+}
+
+static void testDisconnectedMutedDeviceStaysRecorded(void)
+{
+    FakeLock *lock = mutedAirLock();
+    const AudioDeviceID airAway[] = { 1 };
+    step(lock, airAway, 1);
+    CHECK([lock.mutedByLockUIDs isEqualToArray:(@[ @"uid-air" ])]);
+    DEVICES(1, 3);
+    step(lock, d, n);
+    CHECK(![lock.mutedIDs containsObject:@3]);
+    CHECK(lock.mutedByLockUIDs.count == 0);
+}
+
+static void testReleaseUnmutesConnected(void)
+{
+    FakeLock *lock = mutedAirLock();
+    DEVICES(3);
+    [lock releaseMuteInDevices:d count:n];
+    CHECK(![lock.mutedIDs containsObject:@3]);
+    CHECK(lock.mutedByLockUIDs.count == 0);
+    CHECK(lock.muteEngagedUID == nil);
+}
+
+static void testRecordedDeviceNotReMutedAfterRelaunch(void)
+{
+    FakeLock *lock = muteLock();
+    lock.mutableIDs = [NSSet setWithObjects:@3, @4, nil];
+    lock.mutedByLockUIDs = @[ @"uid-air" ];
+    DEVICES(3, 4);
+    CHECK(!step(lock, d, n));
+    CHECK(![lock.mutedIDs containsObject:@3]);
+    CHECK([lock.mutedByLockUIDs isEqualToArray:(@[ @"uid-air" ])]);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -448,6 +631,19 @@ int main(void)
         testSeedUsesCurrentDefaultWithoutSelection();
         testSeedKeepsDisconnectedLockedDevice();
         testNoOpMoveKeepsOverride();
+        testNoMuteWhenPrimaryConnected();
+        testMutesHighestMutableFallback();
+        testNoMutableFallbackUsesNormalTarget();
+        testOverrideNeverMuted();
+        testMuteSettingOffKeepsNormalTarget();
+        testReconcileMutesOnceAndRecords();
+        testReconcileRespectsHandUnmute();
+        testReconcileLeavesUserMutedDevice();
+        testRecoveryUnmutes();
+        testFallbackChangeMovesMute();
+        testDisconnectedMutedDeviceStaysRecorded();
+        testReleaseUnmutesConnected();
+        testRecordedDeviceNotReMutedAfterRelaunch();
     }
     printf(failures == 0 ? "AudioLock tests passed\n" : "%d check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;

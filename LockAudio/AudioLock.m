@@ -38,6 +38,10 @@ static NSString* const kPrefInputPriority = @"InputPriority";
 static NSString* const kPrefOutputPriority = @"OutputPriority";
 static NSString* const kPrefInputPriorityOverride = @"InputPriorityOverride";
 static NSString* const kPrefOutputPriorityOverride = @"OutputPriorityOverride";
+static NSString* const kPrefInputMuteWhenPrimaryAway = @"InputMuteWhenPrimaryAway";
+static NSString* const kPrefOutputMuteWhenPrimaryAway = @"OutputMuteWhenPrimaryAway";
+static NSString* const kPrefInputMutedByLock = @"InputMutedByLock";
+static NSString* const kPrefOutputMutedByLock = @"OutputMutedByLock";
 
 NSString * const AudioLockPriorityUIDKey = @"uid";
 NSString * const AudioLockPriorityNameKey = @"name";
@@ -60,6 +64,8 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     NSString *_pausedKey;
     NSString *_priorityKey;
     NSString *_priorityOverrideKey;
+    NSString *_muteWhenPrimaryAwayKey;
+    NSString *_mutedByLockKey;
     NSMutableDictionary<NSNumber *, NSNumber *> *_participationCache;
     NSMutableArray<NSDate *> *_recentForces;
 }
@@ -80,6 +86,9 @@ static const NSTimeInterval kContestedBackoff = 60.0;
         _priorityKey = isInput ? kPrefInputPriority : kPrefOutputPriority;
         _priorityOverrideKey = isInput ? kPrefInputPriorityOverride : kPrefOutputPriorityOverride;
         _priorityList = @[];
+        _muteWhenPrimaryAwayKey = isInput ? kPrefInputMuteWhenPrimaryAway : kPrefOutputMuteWhenPrimaryAway;
+        _mutedByLockKey = isInput ? kPrefInputMutedByLock : kPrefOutputMutedByLock;
+        _mutedByLockUIDs = @[];
         _forcedID = UINT32_MAX;
         _forcedName = nil;
         _forcedUID = nil;
@@ -281,6 +290,14 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     }
     _priorityList = list;
     _priorityOverride = [prefs boolForKey:_priorityOverrideKey];
+    _muteWhenPrimaryAway = [prefs boolForKey:_muteWhenPrimaryAwayKey];
+    NSMutableArray *muted = [NSMutableArray array];
+    for (id uid in [prefs arrayForKey:_mutedByLockKey]) {
+        if ([uid isKindOfClass:[NSString class]]) {
+            [muted addObject:uid];
+        }
+    }
+    _mutedByLockUIDs = muted;
 }
 
 - (void)saveToDefaults
@@ -636,6 +653,8 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     NSUserDefaults *prefs = [NSUserDefaults standardUserDefaults];
     [prefs setObject:_priorityList forKey:_priorityKey];
     [prefs setBool:_priorityOverride forKey:_priorityOverrideKey];
+    [prefs setBool:_muteWhenPrimaryAway forKey:_muteWhenPrimaryAwayKey];
+    [prefs setObject:_mutedByLockUIDs forKey:_mutedByLockKey];
 }
 
 - (NSArray<NSNumber *> *)matchPriorityListInDevices:(const AudioDeviceID *)devices
@@ -773,6 +792,8 @@ static const NSTimeInterval kContestedBackoff = 60.0;
                                  count:(int)numberOfDevices
 {
     NSArray<NSNumber *> *matches = [self matchPriorityListInDevices:devices count:numberOfDevices];
+    _muteWanted = NO;
+    _muteUnavailable = NO;
 
     if (_priorityOverride) {
         if ([self resolveForcedDeviceInDevices:devices count:numberOfDevices]) {
@@ -783,9 +804,24 @@ static const NSTimeInterval kContestedBackoff = 60.0;
         [self savePriorityToDefaults];
     }
 
+    // Primary (#1) away and the option on: prefer a fallback that can be muted.
+    BOOL wantMute = _muteWhenPrimaryAway && matches.count > 0
+                 && matches[0].unsignedIntValue == kAudioDeviceUnknown;
+    if (wantMute) {
+        BOOL anyMutable = NO;
+        for (NSNumber *match in matches) {
+            if (match.unsignedIntValue != kAudioDeviceUnknown && [self canMuteDevice:match.unsignedIntValue]) {
+                anyMutable = YES;
+                break;
+            }
+        }
+        _muteWanted = anyMutable;
+        _muteUnavailable = !anyMutable;
+    }
+
     for (NSUInteger e = 0; e < matches.count; e++) {
         AudioDeviceID deviceID = matches[e].unsignedIntValue;
-        if (deviceID == kAudioDeviceUnknown) {
+        if (deviceID == kAudioDeviceUnknown || (_muteWanted && ![self canMuteDevice:deviceID])) {
             continue;
         }
         NSDictionary *target = _priorityList[e];
@@ -848,6 +884,124 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     }
     _priorityList = list;
     [self savePriorityToDefaults];
+}
+
+#pragma mark - Mute when primary away
+
+// Mute elements that can be set: the main element, else channels 1–8.
+- (NSArray<NSNumber *> *)settableMuteElementsForDevice:(AudioDeviceID)deviceID
+{
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyMute, self.streamScope, kAudioObjectPropertyElementMain };
+    Boolean settable = false;
+    if (AudioObjectHasProperty(deviceID, &address)
+        && AudioObjectIsPropertySettable(deviceID, &address, &settable) == noErr && settable) {
+        return @[ @(kAudioObjectPropertyElementMain) ];
+    }
+    NSMutableArray *elements = [NSMutableArray array];
+    for (AudioObjectPropertyElement element = 1; element <= 8; element++) {
+        address.mElement = element;
+        settable = false;
+        if (AudioObjectHasProperty(deviceID, &address)
+            && AudioObjectIsPropertySettable(deviceID, &address, &settable) == noErr && settable) {
+            [elements addObject:@(element)];
+        }
+    }
+    return elements;
+}
+
+- (BOOL)canMuteDevice:(AudioDeviceID)deviceID
+{
+    return [self settableMuteElementsForDevice:deviceID].count > 0;
+}
+
+- (BOOL)isDeviceMuted:(AudioDeviceID)deviceID
+{
+    NSNumber *element = [self settableMuteElementsForDevice:deviceID].firstObject;
+    if (element == nil) {
+        return NO;
+    }
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyMute, self.streamScope, element.unsignedIntValue };
+    UInt32 muted = 0;
+    UInt32 size = sizeof(muted);
+    return AudioObjectGetPropertyData(deviceID, &address, 0, NULL, &size, &muted) == noErr && muted != 0;
+}
+
+- (OSStatus)setMuted:(BOOL)muted device:(AudioDeviceID)deviceID
+{
+    NSArray<NSNumber *> *elements = [self settableMuteElementsForDevice:deviceID];
+    if (elements.count == 0) {
+        return kAudioHardwareUnsupportedOperationError;
+    }
+    OSStatus result = noErr;
+    UInt32 value = muted ? 1 : 0;
+    for (NSNumber *element in elements) {
+        AudioObjectPropertyAddress address = { kAudioDevicePropertyMute, self.streamScope, element.unsignedIntValue };
+        OSStatus status = AudioObjectSetPropertyData(deviceID, &address, 0, NULL, sizeof(value), &value);
+        if (status != noErr) {
+            result = status;
+        }
+    }
+    return result;
+}
+
+// Unmutes recorded devices that are connected, except `keepUID`.
+- (void)unmuteRecordedInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices except:(nullable NSString *)keepUID
+{
+    if (_mutedByLockUIDs.count == 0) {
+        return;
+    }
+    NSMutableArray *remaining = [_mutedByLockUIDs mutableCopy];
+    for (int index = 0; index < numberOfDevices; index++) {
+        NSString *uid = [self uidForDevice:devices[index]];
+        if (uid == nil || ![remaining containsObject:uid] || [uid isEqualToString:keepUID]) {
+            continue;
+        }
+        OSStatus status = [self setMuted:NO device:devices[index]];
+        if (status == noErr) {
+            LADebug("%{public}@ unmuted %{public}@", self.directionName, uid);
+            [remaining removeObject:uid];
+        } else {
+            LAError("%{public}@ unmute of %{public}@ failed: OSStatus %d", self.directionName, uid, (int)status);
+        }
+    }
+    if (remaining.count != _mutedByLockUIDs.count) {
+        _mutedByLockUIDs = remaining;
+        [self savePriorityToDefaults];
+    }
+}
+
+- (BOOL)reconcileMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices
+{
+    BOOL mutedNow = NO;
+    if (_muteWanted && _forcedUID != nil) {
+        if (![_forcedUID isEqualToString:_muteEngagedUID]) {
+            _muteEngagedUID = [_forcedUID copy];
+            // Already recorded means LockAudio muted it before; if it's unmuted
+            // now, the user did that (maybe before a relaunch), so leave it.
+            if (![_mutedByLockUIDs containsObject:_forcedUID] && ![self isDeviceMuted:_forcedID]) {
+                OSStatus status = [self setMuted:YES device:_forcedID];
+                if (status == noErr) {
+                    LADebug("%{public}@ primary away; muted %{public}@", self.directionName, _forcedName);
+                    _mutedByLockUIDs = [_mutedByLockUIDs arrayByAddingObject:_forcedUID];
+                    [self savePriorityToDefaults];
+                    mutedNow = YES;
+                } else {
+                    LAError("%{public}@ mute of %{public}@ failed: OSStatus %d", self.directionName, _forcedName, (int)status);
+                }
+            }
+        }
+    } else {
+        _muteEngagedUID = nil;
+    }
+    [self unmuteRecordedInDevices:devices count:numberOfDevices except:_muteEngagedUID];
+    return mutedNow;
+}
+
+- (void)releaseMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices
+{
+    _muteEngagedUID = nil;
+    _muteWanted = NO;
+    [self unmuteRecordedInDevices:devices count:numberOfDevices except:nil];
 }
 
 @end

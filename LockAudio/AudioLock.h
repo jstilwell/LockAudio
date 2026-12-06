@@ -228,6 +228,38 @@ extern NSString * const AudioLockPriorityNameKey;  // @"name": last-seen display
                   toRow:(NSUInteger)dropRow
          visibleIndexes:(NSIndexSet *)visibleIndexes;
 
+/// Persisted per direction: mute the fallback while the #1 entry is away.
+@property (nonatomic) BOOL muteWhenPrimaryAway;
+
+/// Persisted: UIDs this lock muted and still has to unmute.
+@property (nonatomic, copy) NSArray<NSString *> *mutedByLockUIDs;
+
+/// Set by resolvePriorityTargetInDevices:count:. muteWanted: the target should
+/// be muted. muteUnavailable: the #1 entry is away but no connected entry can
+/// be muted, so the normal target is used unmuted.
+@property (nonatomic, readonly) BOOL muteWanted;
+@property (nonatomic, readonly) BOOL muteUnavailable;
+
+/// The device muted for the current outage (in memory); nil when not engaged.
+/// Hand-unmuting it doesn't clear this, so it isn't muted again.
+@property (nonatomic, readonly, copy, nullable) NSString *muteEngagedUID;
+
+/// YES if the device's mute can be set in this direction (main element, else
+/// channels 1–8).
+- (BOOL)canMuteDevice:(AudioDeviceID)deviceID;
+- (BOOL)isDeviceMuted:(AudioDeviceID)deviceID;
+- (OSStatus)setMuted:(BOOL)muted device:(AudioDeviceID)deviceID;
+
+/// Call after resolvePriorityTargetInDevices:count:. Mutes the target once per
+/// outage when muteWanted (recording it only if LockAudio did the muting), and
+/// unmutes recorded devices that are connected and no longer wanted muted.
+/// Returns YES if it muted a device on this call.
+- (BOOL)reconcileMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices;
+
+/// Unmutes every recorded device that's connected and ends the engagement
+/// (option, priority, or lock switched off; app quitting).
+- (void)releaseMuteInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices;
+
 /// Sets forcedID / forcedUID / forcedName / forcedDeviceAvailable to the
 /// target: the override device while it's connected (otherwise the override is
 /// cleared), else the highest-ranked connected entry. Appends unseen devices as
