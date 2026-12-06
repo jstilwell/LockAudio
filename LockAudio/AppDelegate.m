@@ -259,6 +259,24 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
 // The status item can be hidden (macOS drops it behind the notch on a crowded
 // menu bar), and there is no Dock icon or window. Opening the app again while
 // it's running shows the menu at the pointer, so it's always reachable.
+// Leave nothing muted behind: only devices LockAudio muted are unmuted.
+- ( void ) applicationWillTerminate : ( NSNotification* ) notification
+{
+    NSData *deviceData = [ AudioLock connectedDeviceIDs ];
+    if ( deviceData == nil )
+    {
+        return; // the saved record unmutes them on the next launch
+    }
+    const AudioDeviceID *devices = deviceData.bytes;
+    int numberOfDevices = (int)( deviceData.length / sizeof( AudioDeviceID ) );
+    for ( AudioLock *lock in self.locks )
+    {
+        [ lock invalidateDeviceCache ];
+        [ lock releaseMuteInDevices : devices count : numberOfDevices ];
+    }
+}
+
+
 - ( BOOL ) applicationShouldHandleReopen : ( NSApplication* ) sender hasVisibleWindows : ( BOOL ) hasVisibleWindows
 {
     [ menu popUpMenuPositioningItem : nil atLocation : [ NSEvent mouseLocation ] inView : nil ];
@@ -289,6 +307,11 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     for ( AudioLock *lock in self.locks )
     {
         [ lock invalidateDeviceCache ];
+        if ( !lock.enabled || ![ self priorityEnabled ] )
+        {
+            // Muting only happens under priority with the lock on.
+            [ lock releaseMuteInDevices : devices count : numberOfDevices ];
+        }
         if ( lock.enabled )
         {
             [ self enforceLock : lock devices : devices count : numberOfDevices ];
@@ -332,6 +355,14 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
         {
             // No ranked device connected: leave the system's pick alone.
             return;
+        }
+        if ( [ lock reconcileMuteInDevices : devices count : numberOfDevices ] )
+        {
+            NSString *primary = lock.priorityList.firstObject[ AudioLockPriorityNameKey ] ?: @"The primary device";
+            [ self postNotificationForLock : lock
+                                      kind : @"muted"
+                                     title : [ NSString stringWithFormat : @"%@ muted", lock.capitalizedDirectionName ]
+                                      body : [ NSString stringWithFormat : @"%@ disconnected. LockAudio muted %@.", primary, lock.forcedName ] ];
         }
         // Only "another device took it" is news. A move because the target
         // itself changed (better device connected, current one gone, override
@@ -787,6 +818,18 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
         NSString *title = [ NSString stringWithFormat : @"%@ (not connected)", lock.forcedName ];
         NSMenuItem *missingItem = [ targetMenu addItemWithTitle : title action : NULL keyEquivalent : @"" ];
         missingItem.state = NSControlStateValueOn;
+    }
+
+    if ( [ self priorityEnabled ] && lock.muteEngagedUID != nil )
+    {
+        NSString *primary = lock.priorityList.firstObject[ AudioLockPriorityNameKey ] ?: @"the primary device";
+        [ targetMenu addItemWithTitle : [ NSString stringWithFormat : @"%@ muted until %@ reconnects", lock.capitalizedDirectionName, primary ]
+                               action : NULL keyEquivalent : @"" ];
+    }
+    else if ( [ self priorityEnabled ] && lock.muteUnavailable )
+    {
+        [ targetMenu addItemWithTitle : [ NSString stringWithFormat : @"Couldn’t mute: no connected %@ device can be muted", lock.directionName ]
+                               action : NULL keyEquivalent : @"" ];
     }
 
     if ( lock.status == AudioLockStatusContested )

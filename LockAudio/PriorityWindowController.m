@@ -21,6 +21,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     NSTableView *_tableView;
     NSButton *_showDisconnectedCheckbox;
     NSSegmentedControl *_moveControl;
+    NSButton *_muteCheckbox;
     // Connected AudioDeviceID per list entry (kAudioDeviceUnknown if away),
     // from the last reloadDevices, keyed by direction.
     NSDictionary<NSNumber *, NSArray<NSNumber *> *> *_matches;
@@ -103,6 +104,8 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     [_moveControl setToolTip:@"Move the selected device up" forSegment:0];
     [_moveControl setToolTip:@"Move the selected device down" forSegment:1];
 
+    _muteCheckbox = [NSButton checkboxWithTitle:@"" target:self action:@selector(muteChanged:)];
+
     NSStackView *controls = [NSStackView stackViewWithViews:@[ _moveControl, _showDisconnectedCheckbox ]];
     controls.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     controls.distribution = NSStackViewDistributionEqualCentering;
@@ -111,7 +114,7 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     hint.textColor = [NSColor secondaryLabelColor];
     hint.font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
 
-    NSStackView *stack = [NSStackView stackViewWithViews:@[ _directionControl, scrollView, controls, hint ]];
+    NSStackView *stack = [NSStackView stackViewWithViews:@[ _directionControl, scrollView, controls, _muteCheckbox, hint ]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
     stack.spacing = 10;
@@ -182,6 +185,10 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     _rows = rows;
     [_tableView reloadData];
     [self selectUID:selected];
+
+    AudioLock *lock = self.currentLock;
+    _muteCheckbox.title = [NSString stringWithFormat:@"Mute %@ if primary device disconnects", lock.directionName];
+    _muteCheckbox.state = lock.muteWhenPrimaryAway ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (nullable NSString *)selectedUID
@@ -268,6 +275,16 @@ static NSPasteboardType const kPriorityRowType = @"com.lockaudio.priority-row";
     NSString *uid = self.selectedUID;
     if (uid != nil) {
         [self moveEntryWithUID:uid by:(sender.selectedSegment == 0 ? -1 : 1)];
+    }
+}
+
+- (void)muteChanged:(id)sender
+{
+    AudioLock *lock = self.currentLock;
+    lock.muteWhenPrimaryAway = _muteCheckbox.state == NSControlStateValueOn;
+    [lock savePriorityToDefaults];
+    if (_onChange) {
+        _onChange(lock);
     }
 }
 
