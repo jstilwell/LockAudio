@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		3333F8A7219874D300816A9F /* AppDelegate.m in Sources */ = {isa = PBXBuildFile; fileRef = 3333F8A6219874D300816A9F /* AppDelegate.m */; };
 		5F15B4F1E0644EBABCC959C3 /* AudioLock.m in Sources */ = {isa = PBXBuildFile; fileRef = 52BCABA87292405CA2EDE4CC /* AudioLock.m */; };
+		ED6A82FADB1F4EE88A8C7B0C /* PriorityWindowController.m in Sources */ = {isa = PBXBuildFile; fileRef = E4D607BAF7BB4EE69586DBD1 /* PriorityWindowController.m */; };
 		3333F8A9219874D600816A9F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 3333F8A8219874D600816A9F /* Assets.xcassets */; };
 		3333F8AC219874D600816A9F /* MainMenu.xib in Resources */ = {isa = PBXBuildFile; fileRef = 3333F8AA219874D600816A9F /* MainMenu.xib */; };
 		3333F8AF219874D600816A9F /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 3333F8AE219874D600816A9F /* main.m */; };
@@ -21,6 +22,8 @@
 		3333F8A6219874D300816A9F /* AppDelegate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AppDelegate.m; sourceTree = "<group>"; };
 		52BCABA87292405CA2EDE4CC /* AudioLock.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AudioLock.m; sourceTree = "<group>"; };
 		C23DF0C101AF4273A91B5CC8 /* AudioLock.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AudioLock.h; sourceTree = "<group>"; };
+		E4D607BAF7BB4EE69586DBD1 /* PriorityWindowController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PriorityWindowController.m; sourceTree = "<group>"; };
+		B207B615329245399A7A3943 /* PriorityWindowController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PriorityWindowController.h; sourceTree = "<group>"; };
 		3333F8A8219874D600816A9F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		3333F8AB219874D600816A9F /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.xib; name = Base; path = Base.lproj/MainMenu.xib; sourceTree = "<group>"; };
 		3333F8AD219874D600816A9F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -66,6 +69,8 @@
 				3333F8A6219874D300816A9F /* AppDelegate.m */,
 				C23DF0C101AF4273A91B5CC8 /* AudioLock.h */,
 				52BCABA87292405CA2EDE4CC /* AudioLock.m */,
+				B207B615329245399A7A3943 /* PriorityWindowController.h */,
+				E4D607BAF7BB4EE69586DBD1 /* PriorityWindowController.m */,
 				3333F8A8219874D600816A9F /* Assets.xcassets */,
 				3333F8AA219874D600816A9F /* MainMenu.xib */,
 				3333F8AD219874D600816A9F /* Info.plist */,
@@ -165,6 +170,7 @@
 				3333F8AF219874D600816A9F /* main.m in Sources */,
 				3333F8A7219874D300816A9F /* AppDelegate.m in Sources */,
 				5F15B4F1E0644EBABCC959C3 /* AudioLock.m in Sources */,
+				ED6A82FADB1F4EE88A8C7B0C /* PriorityWindowController.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

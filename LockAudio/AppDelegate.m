@@ -1,5 +1,6 @@
 #import "AppDelegate.h"
 #import "AudioLock.h"
+#import "PriorityWindowController.h"
 #import <CoreAudio/CoreAudio.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <UserNotifications/UserNotifications.h>
@@ -60,6 +61,7 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     NSStatusItem* statusItem;
     AudioLock* inputLock;
     AudioLock* outputLock;
+    PriorityWindowController* priorityWindow;
     BOOL menuOpen;
     BOOL screenLocked;
     // Shared listener block for all the CoreAudio property listeners.
@@ -303,6 +305,11 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     if ( menuOpen )
     {
         [ self populateMenu : menu ];
+    }
+
+    if ( priorityWindow.window.visible )
+    {
+        [ priorityWindow reloadDevices ];
     }
 }
 
@@ -702,6 +709,7 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
 
     [ target addItem : [ NSMenuItem separatorItem ] ];
 
+    [ self addItemTo : target title : @"Set Up Device Priority…" action : @selector(showPriorityWindow) symbol : @"list.number" ];
     [ self addItemTo : target title : @"Sound Settings…" action : @selector(openSoundSettings) symbol : @"gearshape" ];
 
     // Targeting Sparkle's controller lets it disable the item while a check
@@ -891,10 +899,7 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
 - ( void ) toggleDevicePriority
 {
     BOOL enable = ![ self priorityEnabled ];
-    if ( enable )
-    {
-        [ self ensurePrioritySeeded ];
-    }
+    BOOL seededNow = enable && [ self ensurePrioritySeeded ];
     [ [ NSUserDefaults standardUserDefaults ] setBool : enable forKey : kPrefDevicePriorityEnabled ];
 
     for ( AudioLock *lock in self.locks )
@@ -909,6 +914,29 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
         [ lock resetContention ];
     }
     [ self enforceLocks ];
+
+    // First time on: show the lists so they can be ranked.
+    if ( seededNow )
+    {
+        [ self showPriorityWindow ];
+    }
+}
+
+
+- ( void ) showPriorityWindow
+{
+    [ self ensurePrioritySeeded ];
+    if ( priorityWindow == nil )
+    {
+        __weak typeof( self ) weakSelf = self;
+        priorityWindow = [ [ PriorityWindowController alloc ] initWithInputLock : inputLock
+                                                                     outputLock : outputLock
+                                                                       onChange : ^{ [ weakSelf enforceLocks ]; } ];
+    }
+    [ priorityWindow reloadDevices ];
+    [ self activateApp ];
+    [ priorityWindow showWindow : nil ];
+    [ priorityWindow.window makeKeyAndOrderFront : nil ];
 }
 
 
