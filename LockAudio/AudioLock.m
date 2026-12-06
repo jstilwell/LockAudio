@@ -765,4 +765,78 @@ static const NSTimeInterval kContestedBackoff = 60.0;
     [self savePriorityToDefaults];
 }
 
+- (BOOL)resolvePriorityTargetInDevices:(const AudioDeviceID *)devices
+                                 count:(int)numberOfDevices
+{
+    NSArray<NSNumber *> *matches = [self matchPriorityListInDevices:devices count:numberOfDevices];
+
+    if (_priorityOverride) {
+        if ([self resolveForcedDeviceInDevices:devices count:numberOfDevices]) {
+            return YES;
+        }
+        LADebug("%{public}@ override device '%{public}@' gone; priority list resumes", self.directionName, _forcedName);
+        _priorityOverride = NO;
+        [self savePriorityToDefaults];
+    }
+
+    for (NSUInteger e = 0; e < matches.count; e++) {
+        AudioDeviceID deviceID = matches[e].unsignedIntValue;
+        if (deviceID == kAudioDeviceUnknown) {
+            continue;
+        }
+        NSDictionary *target = _priorityList[e];
+        BOOL changed = _forcedID != deviceID || ![_forcedUID isEqualToString:target[AudioLockPriorityUIDKey]];
+        _forcedID = deviceID;
+        self.forcedUID = target[AudioLockPriorityUIDKey];
+        self.forcedName = target[AudioLockPriorityNameKey];
+        _forcedDeviceAvailable = YES;
+        if (changed) {
+            [self saveToDefaults];
+        }
+        return YES;
+    }
+
+    _forcedDeviceAvailable = NO;
+    return NO;
+}
+
+- (void)seedPriorityInDevices:(const AudioDeviceID *)devices
+                        count:(int)numberOfDevices
+{
+    AudioDeviceID first = kAudioDeviceUnknown;
+    if (self.hasSelection && [self resolveForcedDeviceInDevices:devices count:numberOfDevices]) {
+        first = _forcedID;
+    } else {
+        [self readCurrentDefaultDevice:&first];
+    }
+
+    NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithObjects:
+        @(first), @([self builtInDeviceInDevices:devices count:numberOfDevices]), nil];
+    for (int index = 0; index < numberOfDevices; index++) {
+        [order addObject:@(devices[index])];
+    }
+
+    NSMutableArray *list = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSNumber *number in order) {
+        AudioDeviceID deviceID = number.unsignedIntValue;
+        BOOL connected = NO;
+        for (int index = 0; index < numberOfDevices && !connected; index++) {
+            connected = devices[index] == deviceID;
+        }
+        if (deviceID == kAudioDeviceUnknown || !connected || ![self deviceParticipates:deviceID]) {
+            continue;
+        }
+        NSString *uid = [self uidForDevice:deviceID];
+        if (uid == nil || [seen containsObject:uid]) {
+            continue;
+        }
+        [seen addObject:uid];
+        [list addObject:@{ AudioLockPriorityUIDKey: uid,
+                           AudioLockPriorityNameKey: [self nameForDevice:deviceID] ?: uid }];
+    }
+    _priorityList = list;
+    [self savePriorityToDefaults];
+}
+
 @end

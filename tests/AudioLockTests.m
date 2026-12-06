@@ -17,6 +17,8 @@ static int failures = 0;
 @property (nonatomic, copy) NSDictionary<NSNumber *, NSString *> *uids;   // device id -> UID
 @property (nonatomic, copy) NSDictionary<NSNumber *, NSString *> *names;  // device id -> name
 @property (nonatomic, copy) NSSet<NSNumber *> *otherDirection;            // ids with no stream this way
+@property (nonatomic) AudioDeviceID currentDefault;                       // 0 = unreadable
+@property (nonatomic) AudioDeviceID builtIn;                              // used when it's in the device list
 @end
 
 @implementation FakeLock
@@ -25,6 +27,19 @@ static int failures = 0;
 - (NSString *)nameForDevice:(AudioDeviceID)deviceID { return self.names[@(deviceID)]; }
 - (void)saveToDefaults {} // keep the tests out of NSUserDefaults
 - (void)savePriorityToDefaults {}
+- (BOOL)readCurrentDefaultDevice:(AudioDeviceID *)deviceID
+{
+    if (self.currentDefault == 0) { return NO; }
+    *deviceID = self.currentDefault;
+    return YES;
+}
+- (AudioDeviceID)builtInDeviceInDevices:(const AudioDeviceID *)devices count:(int)numberOfDevices
+{
+    for (int i = 0; i < numberOfDevices; i++) {
+        if (self.builtIn != 0 && devices[i] == self.builtIn) { return self.builtIn; }
+    }
+    return kAudioDeviceUnknown;
+}
 @end
 
 static FakeLock *lockedTo(AudioDeviceID deviceID, NSString *uid, NSString *name)
@@ -272,6 +287,109 @@ static void testMoveKeepsLeadingHiddenInFront(void)
     CHECK([listUIDs(lock) isEqualToArray:(@[ @"x", @"C", @"A" ])]);
 }
 
+// Ranked: usb(1) liberty(2) air(3) builtin(4), device ids 1..4 with matching UIDs.
+static FakeLock *rankedLock(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-usb", @"USB"), entry(@"uid-liberty", @"Liberty"),
+                                     entry(@"uid-air", @"AirPods"), entry(@"uid-builtin", @"Built-in") ]);
+    lock.uids = @{ @1: @"uid-usb", @2: @"uid-liberty", @3: @"uid-air", @4: @"uid-builtin", @5: @"uid-new" };
+    lock.names = @{ @1: @"USB", @2: @"Liberty", @3: @"AirPods", @4: @"Built-in", @5: @"New" };
+    return lock;
+}
+
+static void testTopConnectedEntryWins(void)
+{
+    FakeLock *lock = rankedLock();
+    const AudioDeviceID devices[] = { 4, 3 };
+    CHECK([lock resolvePriorityTargetInDevices:devices count:2]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-air"]);
+    CHECK(lock.forcedID == 3);
+    CHECK([lock.forcedName isEqualToString:@"AirPods"]);
+    CHECK(lock.forcedDeviceAvailable);
+}
+
+static void testFallsBackAndReturns(void)
+{
+    FakeLock *lock = rankedLock();
+    const AudioDeviceID all[] = { 1, 3, 4 };
+    CHECK([lock resolvePriorityTargetInDevices:all count:3]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-usb"]);
+    const AudioDeviceID withoutUSB[] = { 3, 4 };
+    CHECK([lock resolvePriorityTargetInDevices:withoutUSB count:2]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-air"]);
+    CHECK([lock resolvePriorityTargetInDevices:all count:3]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-usb"]);
+}
+
+static void testOverrideHoldsWhileConnected(void)
+{
+    FakeLock *lock = rankedLock();
+    lock.forcedID = 3; lock.forcedUID = @"uid-air"; lock.forcedName = @"AirPods";
+    lock.priorityOverride = YES;
+    const AudioDeviceID devices[] = { 1, 3, 4 };
+    CHECK([lock resolvePriorityTargetInDevices:devices count:3]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-air"]);
+    CHECK(lock.priorityOverride);
+}
+
+static void testOverrideEndsOnDisconnect(void)
+{
+    FakeLock *lock = rankedLock();
+    lock.forcedID = 3; lock.forcedUID = @"uid-air"; lock.forcedName = @"AirPods";
+    lock.priorityOverride = YES;
+    const AudioDeviceID airGone[] = { 2, 4 };
+    CHECK([lock resolvePriorityTargetInDevices:airGone count:2]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-liberty"]);
+    CHECK(!lock.priorityOverride);
+    const AudioDeviceID airBack[] = { 2, 3, 4 };
+    CHECK([lock resolvePriorityTargetInDevices:airBack count:3]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-liberty"]);
+}
+
+static void testNoConnectedEntryResolvesToNothing(void)
+{
+    FakeLock *lock = priorityLock(@[ entry(@"uid-usb", @"USB") ]);
+    lock.forcedID = 1; lock.forcedUID = @"uid-usb"; lock.forcedName = @"USB";
+    lock.forcedDeviceAvailable = YES;
+    const AudioDeviceID none[] = { 0 };
+    CHECK(![lock resolvePriorityTargetInDevices:none count:0]);
+    CHECK(!lock.forcedDeviceAvailable);
+    CHECK([lock.forcedUID isEqualToString:@"uid-usb"]);
+}
+
+static void testNewDeviceDoesNotBeatBuiltIn(void)
+{
+    FakeLock *lock = rankedLock();
+    lock.priorityList = @[ entry(@"uid-builtin", @"Built-in") ];
+    const AudioDeviceID devices[] = { 5, 4 };
+    CHECK([lock resolvePriorityTargetInDevices:devices count:2]);
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"uid-builtin", @"uid-new" ])]);
+    CHECK([lock.forcedUID isEqualToString:@"uid-builtin"]);
+}
+
+static void testSeedOrder(void)
+{
+    FakeLock *lock = lockedTo(12, @"uid-12", @"Twelve");
+    lock.uids = @{ @10: @"uid-10", @11: @"uid-11", @12: @"uid-12" };
+    lock.names = @{ @10: @"Ten", @11: @"Eleven", @12: @"Twelve" };
+    lock.builtIn = 10;
+    const AudioDeviceID devices[] = { 10, 11, 12 };
+    [lock seedPriorityInDevices:devices count:3];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"uid-12", @"uid-10", @"uid-11" ])]);
+}
+
+static void testSeedUsesCurrentDefaultWithoutSelection(void)
+{
+    FakeLock *lock = lockedTo(UINT32_MAX, nil, nil);
+    lock.uids = @{ @10: @"uid-10", @11: @"uid-11", @12: @"uid-12" };
+    lock.names = @{ @10: @"Ten", @11: @"Eleven", @12: @"Twelve" };
+    lock.builtIn = 10;
+    lock.currentDefault = 11;
+    const AudioDeviceID devices[] = { 10, 11, 12 };
+    [lock seedPriorityInDevices:devices count:3];
+    CHECK([listUIDs(lock) isEqualToArray:(@[ @"uid-11", @"uid-10", @"uid-12" ])]);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -294,6 +412,14 @@ int main(void)
         testMoveWithAllVisible();
         testMoveCarriesHiddenEntries();
         testMoveKeepsLeadingHiddenInFront();
+        testTopConnectedEntryWins();
+        testFallsBackAndReturns();
+        testOverrideHoldsWhileConnected();
+        testOverrideEndsOnDisconnect();
+        testNoConnectedEntryResolvesToNothing();
+        testNewDeviceDoesNotBeatBuiltIn();
+        testSeedOrder();
+        testSeedUsesCurrentDefaultWithoutSelection();
     }
     printf(failures == 0 ? "AudioLock tests passed\n" : "%d check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;

@@ -228,6 +228,21 @@ extern NSString * const AudioLockPriorityNameKey;  // @"name": last-seen display
                   toRow:(NSUInteger)dropRow
          visibleIndexes:(NSIndexSet *)visibleIndexes;
 
+/// Sets forcedID / forcedUID / forcedName / forcedDeviceAvailable to the
+/// target: the override device while it's connected (otherwise the override is
+/// cleared), else the highest-ranked connected entry. Appends unseen devices as
+/// a side effect. Returns NO, with forcedDeviceAvailable NO and the forced
+/// identity untouched, when no entry is connected.
+- (BOOL)resolvePriorityTargetInDevices:(const AudioDeviceID *)devices
+                                 count:(int)numberOfDevices;
+
+/// Replaces priorityList: the lock's resolved forced device, or else the
+/// current system default; then the built-in device; then the other
+/// participating devices in `devices` order. Deduplicated by UID; devices
+/// without a UID are skipped.
+- (void)seedPriorityInDevices:(const AudioDeviceID *)devices
+                        count:(int)numberOfDevices;
+
 @end
 
 NS_ASSUME_NONNULL_END
