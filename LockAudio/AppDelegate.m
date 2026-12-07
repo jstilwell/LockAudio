@@ -740,7 +740,10 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
 
     [ target addItem : [ NSMenuItem separatorItem ] ];
 
-    [ self addItemTo : target title : @"Set Up Device Priority…" action : @selector(showPriorityWindow) symbol : @"list.number" ];
+    if ( [ self priorityEnabled ] )
+    {
+        [ self addItemTo : target title : @"Configure Device Priority…" action : @selector(showPriorityWindow) symbol : @"list.number" ];
+    }
     [ self addItemTo : target title : @"Sound Settings…" action : @selector(openSoundSettings) symbol : @"gearshape" ];
 
     // Targeting Sparkle's controller lets it disable the item while a check
@@ -943,7 +946,10 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
 - ( void ) toggleDevicePriority
 {
     BOOL enable = ![ self priorityEnabled ];
-    BOOL seededNow = enable && [ self ensurePrioritySeeded ];
+    if ( enable )
+    {
+        [ self ensurePrioritySeeded ];
+    }
     [ [ NSUserDefaults standardUserDefaults ] setBool : enable forKey : kPrefDevicePriorityEnabled ];
 
     for ( AudioLock *lock in self.locks )
@@ -959,8 +965,8 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     }
     [ self enforceLocks ];
 
-    // First time on: show the lists so they can be ranked.
-    if ( seededNow )
+    // Turning on: show the lists so they can be ranked.
+    if ( enable )
     {
         [ self showPriorityWindow ];
     }
@@ -1144,8 +1150,7 @@ typedef NS_ENUM(NSUInteger, StatusIconState) {
     NSArray<NSArray<NSString*>*> *links = @[
         @[ @"https://www.lockaudio.com", @"https://www.lockaudio.com" ],
         @[ @"https://github.com/jstilwell/LockAudio", @"https://github.com/jstilwell/LockAudio" ],
-        @[ @"jesse@stilwe.com", @"mailto:jesse@stilwe.com" ],
-        @[ @"https://stilwe.com", @"https://stilwe.com" ],
+        @[ @"contact@lockaudio.com", @"mailto:contact@lockaudio.com" ],
     ];
     for ( NSArray<NSString*> *link in links )
     {
