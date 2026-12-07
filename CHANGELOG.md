@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.4.0 - 12-07-2026
+
+### Changed
+
+- Turning on Device Priority now opens the priority window every time, so you can check the order straight away.
+- Set Up Device Priority… is now Configure Device Priority…, and only appears in the menu while Device Priority is on.
+- The About window now lists contact@lockaudio.com for support.
+
 ## 2.3.0 - 12-06-2026
 
 ### Added
